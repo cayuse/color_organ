@@ -1,0 +1,12 @@
+# Credentials (copy secrets.h.example -> secrets.h)
+secrets.h
+
+# Arduino build output
+build/
+
+# KiCad local / cache files
+*-backups/
+*.kicad_prl
+fp-info-cache
+*.bak
+*~
