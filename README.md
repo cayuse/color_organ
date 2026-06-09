@@ -60,3 +60,18 @@ bass-heavy vs. bright tracks with no manual tuning.
 
 Band centers/widths, colors, and all smoothing constants are tunable near the
 top of the sketch and documented inline.
+
+## Lineage & credit
+
+This is the ESP32 "mini" entry in the **vTree** family of color-organ projects. The
+auto-leveling approach — adapting each band to the music *statistically* instead of
+hand-tuning thresholds — comes from
+[@mokus0's Haskell host-control version](https://github.com/bondians/color-organ).
+Its `Channel.hs` leans on the same three ideas this firmware does: asymmetric
+attack/decay smoothing, a bounded sample history, and **normal-CDF normalization**
+of the current level against each band's running mean and standard deviation.
+
+This is an independent reimplementation on bare-metal ESP32-C3 — the firmware and
+its embedded realization of that DSP (I2S capture, on-device FFT/band split, the
+per-band CDF auto-EQ, attack/release, global auto-gain, gamma) are mine; the core
+auto-leveling concept and the vTree lineage are shared.
