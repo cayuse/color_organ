@@ -3,7 +3,7 @@
 #pragma once
 #include <stdint.h>
 
-#define FW_VERSION "2.0.0"
+#define FW_VERSION "2.1.0"
 
 // ---------------------------------------------------------------- pins (ESP32-C3)
 // NOTE: GPIO2, GPIO8 and GPIO9 are boot-strapping pins on the C3. GPIO9 held LOW

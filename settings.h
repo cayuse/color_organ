@@ -17,7 +17,7 @@
 #include "layout.h"
 
 #define SETTINGS_MAGIC        0xABCEu
-#define SETTINGS_IMAGE_SIZE   64      // bytes of the EEPROM image this file owns
+#define SETTINGS_IMAGE_SIZE   65      // bytes of the EEPROM image this file owns
 #define EEPROM_SIZE           512     // size of the NVS blob (unchanged from v1)
 
 // Offsets inside the image. Gaps are legacy bytes that are preserved untouched.
@@ -33,13 +33,15 @@ enum : uint8_t {
   SO_SINGLE         = 48,  // r, g, b, (legacy), pixels u16
   SO_RANDOM_LEGACY  = 54,  // u16, unused
   SO_CHASE          = 56,  // speed, r, g, b, pixels u16
-  SO_TOTAL_PIXELS   = 62   // u16 LE
+  SO_TOTAL_PIXELS   = 62,  // u16 LE
+  SO_ORGAN_BANDS    = 64   // band tuning mode (v2.1; 0 = adaptive so older images get the new default)
 };
 
 enum : uint8_t { COLOR_ORDER_GRB = 0, COLOR_ORDER_RGB = 1 };
 enum : uint8_t { COLOR_MIRRORED = 0, COLOR_CONTINUOUS = 1 };
 enum : uint8_t { VISUAL_DIMMING = 0, VISUAL_VU = 1 };
 enum : uint8_t { MOTION_FORWARD = 0, MOTION_MIRRORED = 1 };
+enum : uint8_t { BANDS_ADAPTIVE = 0, BANDS_FIXED = 1 };
 
 struct Settings {
   uint8_t  mode;                 // Mode to run (and to restore at boot)
@@ -53,6 +55,7 @@ struct Settings {
   uint8_t  organColorMode;         // COLOR_*
   uint8_t  organVisualMode;        // VISUAL_*
   uint8_t  organMotionMode;        // MOTION_*
+  uint8_t  organBandMode;          // BANDS_*
 
   uint8_t  cyclerSpeed;            // 25..150 ms per step
   uint16_t cyclerPixels;           // stored for compatibility; cycler uses the whole strip
@@ -88,6 +91,7 @@ static inline void settingsDefaults(Settings &s) {
   s.organColorMode = COLOR_MIRRORED;
   s.organVisualMode = VISUAL_DIMMING;
   s.organMotionMode = MOTION_MIRRORED;
+  s.organBandMode = BANDS_ADAPTIVE;
   s.cyclerSpeed = 50;
   s.cyclerPixels = DEFAULT_PIXELS;
   s.cyclerStyle = 0;
@@ -122,6 +126,7 @@ static inline void settingsSanitize(Settings &s) {
   if (s.organColorMode > COLOR_CONTINUOUS) s.organColorMode = d.organColorMode;
   if (s.organVisualMode > VISUAL_VU) s.organVisualMode = d.organVisualMode;
   if (s.organMotionMode > MOTION_MIRRORED) s.organMotionMode = d.organMotionMode;
+  if (s.organBandMode > BANDS_FIXED) s.organBandMode = d.organBandMode;
   if (s.cyclerSpeed < 25 || s.cyclerSpeed > 150) s.cyclerSpeed = d.cyclerSpeed;
   if (s.cyclerPixels < 1 || s.cyclerPixels > MAX_PIXELS) s.cyclerPixels = d.cyclerPixels;
   if (s.cyclerStyle > 4) s.cyclerStyle = d.cyclerStyle;
@@ -152,6 +157,7 @@ static inline bool settingsDecode(const uint8_t *img, Settings &s) {
   s.organColorMode = img[SO_ORGAN + 2];
   s.organVisualMode = img[SO_ORGAN + 3];
   s.organMotionMode = img[SO_ORGAN + 4];
+  s.organBandMode = img[SO_ORGAN_BANDS];
 
   s.cyclerSpeed = img[SO_CYCLER + 0];
   s.cyclerPixels = rdU16(img + SO_CYCLER + 2);
@@ -188,6 +194,7 @@ static inline void settingsEncode(const Settings &s, uint8_t *img) {
   img[SO_ORGAN + 2] = s.organColorMode;
   img[SO_ORGAN + 3] = s.organVisualMode;
   img[SO_ORGAN + 4] = s.organMotionMode;
+  img[SO_ORGAN_BANDS] = s.organBandMode;
 
   img[SO_CYCLER + 0] = s.cyclerSpeed;
   wrU16(img + SO_CYCLER + 2, s.cyclerPixels);
@@ -213,5 +220,6 @@ static_assert(SO_ORGAN + 5 == SO_CYCLER, "organ config overlaps cycler config");
 static_assert(SO_CYCLER + 9 + sizeof(((Settings *)0)->gradientColors) == SO_CYCLER + 24, "gradient colours overlap blend mode");
 static_assert(SO_CYCLER + 25 <= SO_SINGLE, "cycler config overlaps single colour");
 static_assert(SO_SINGLE + 6 == SO_RANDOM_LEGACY, "single colour overlaps legacy field");
+static_assert(SO_TOTAL_PIXELS + 2 == SO_ORGAN_BANDS, "band mode overlaps total pixels");
+static_assert(SO_ORGAN_BANDS + 1 == SETTINGS_IMAGE_SIZE, "image size does not cover band mode");
 static_assert(SO_CHASE + 6 == SO_TOTAL_PIXELS, "chase config overlaps pixel count");
-static_assert(SO_TOTAL_PIXELS + 2 == SETTINGS_IMAGE_SIZE, "image size mismatch");

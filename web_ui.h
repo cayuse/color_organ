@@ -340,6 +340,14 @@ void sendColorOrganPage() {
   pageRadio("motionMode", "mirrored", cfg.organMotionMode == MOTION_MIRRORED, "From both ends");
   pageHint("Fill direction only applies to VU Meter; Dimming ignores it.");
 
+  page.print("<hr><h2>Bands</h2><label>Band tuning:</label>");
+  pageRadio("bandMode", "adaptive", cfg.organBandMode == BANDS_ADAPTIVE, "Self-tuning (follows the music)");
+  pageRadio("bandMode", "fixed", cfg.organBandMode == BANDS_FIXED, "Fixed (80 / 300 / 1000 / 3500 Hz)");
+  page.print("<div class='status' id='edges'>&nbsp;</div>");
+  pageHint("Self-tuning listens for about a minute and then splits the music into four equal shares of energy, "
+           "so every band stays busy. The split drifts slowly as the music changes. Fixed is the original "
+           "frequency layout.");
+
   page.printf("<script>var T=%u;", (unsigned)cfg.totalPixels);
   page.print("function upd(){var p=+document.getElementById('ppcS').value,r=+document.getElementById('repS').value,u=4*p*r;"
              "var t='Pattern: 4 bands &times; '+p+' px &times; '+r+' repeat'+(r>1?'s':'')+' = '+u+' pixels. Strip: '+T+'. ';"
@@ -350,7 +358,13 @@ void sendColorOrganPage() {
              "function fit(){var r=+document.getElementById('repS').value,p=Math.floor(T/(4*r));");
   page.printf("if(p<1)p=1;if(p>%d)p=%d;", ORGAN_MAX_PPC, ORGAN_MAX_PPC);
   page.print("document.getElementById('ppcS').value=p;show('ppc',p);upd();set('pixelsPerChannel='+p);}"
-             "upd();</script>");
+             "upd();"
+             "function pe(){fetch('/status?peek=1').then(function(r){return r.json();}).then(function(j){"
+             "var h=j.edges_hz,t='Bands now: '+h.join(' &ndash; ')+' Hz';"
+             "if(j.band_mode=='adaptive'&&j.tune_signal_frames<200)t+=' (listening&hellip;)';"
+             "var g='';for(var i=0;i<j.bands.length;i++)g+=(j.bands[i].gated?' muted':' '+Math.round(j.bands[i].out*100)+'%');"
+             "document.getElementById('edges').innerHTML=t+'<br>Levels:'+g;}).catch(function(){});}"
+             "pe();setInterval(pe,2000);</script>");
   page.print(BACK_BUTTON);
   page.end();
 }
@@ -515,6 +529,11 @@ void handleColorOrgan() {
     if (m == "forward") { cfg.organMotionMode = MOTION_FORWARD; settingsMarkDirty(); }
     else if (m == "mirrored") { cfg.organMotionMode = MOTION_MIRRORED; settingsMarkDirty(); }
   }
+  if (server.hasArg("bandMode")) {
+    String m = server.arg("bandMode");
+    if (m == "adaptive") { cfg.organBandMode = BANDS_ADAPTIVE; settingsMarkDirty(); }
+    else if (m == "fixed") { cfg.organBandMode = BANDS_FIXED; settingsMarkDirty(); }
+  }
   finishRequest("/colororgan", sendColorOrganPage);
 }
 
@@ -631,7 +650,7 @@ void handleStopMapping() {
 
 // ---------------------------------------------------------------- diagnostics
 void handleStatus() {
-  static char json[900];
+  static char json[1700];
   uint64_t upMs = (uint64_t)(esp_timer_get_time() / 1000LL);
   int n = snprintf(json, sizeof(json),
     "{\"fw\":\"%s\",\"host\":\"%s\",\"uptime_s\":%llu,"
@@ -641,7 +660,7 @@ void handleStatus() {
     "\"heap_free\":%lu,\"heap_min_free\":%lu,\"heap_largest_block\":%lu,\"loop_stack_min_free\":%lu,"
     "\"wifi_connected\":%s,\"rssi\":%d,\"wifi_drops\":%lu,\"wifi_retries\":%lu,"
     "\"audio_running\":%s,\"audio_read_errors\":%lu,\"audio_restarts\":%lu,\"frames\":%lu,"
-    "\"loop_max_ms\":%lu,\"pixels\":%u,\"strip_alloc_ok\":%s,\"settings_commit_fails\":%lu}",
+    "\"loop_max_ms\":%lu,\"pixels\":%u,\"strip_alloc_ok\":%s,\"settings_commit_fails\":%lu,\"bands\":[",
     FW_VERSION, g_hostname, (unsigned long long)(upMs / 1000ULL),
     resetReasonName(g_resetReason), (unsigned long)rtcDiag.bootCount, (unsigned long)rtcDiag.abnormalResets,
     resetReasonName((esp_reset_reason_t)rtcDiag.lastAbnormalReason), (unsigned long)rtcDiag.consecutiveCrashes,
@@ -653,11 +672,33 @@ void handleStatus() {
     g_audioEnabled ? "true" : "false", (unsigned long)g_audioErrors, (unsigned long)g_audioRestarts, (unsigned long)g_frames,
     (unsigned long)g_loopMaxMs, (unsigned)strip->numPixels(),
     (strip->numPixels() == cfg.totalPixels) ? "true" : "false", (unsigned long)g_settingsCommitFails);
+  // Per-band analyser state: val = log energy of the last frame, mean/sigma =
+  // what the auto-EQ normalises against, level = smoothed band level, out =
+  // what the renderer got, gated = the sustained-silence rule zeroed the band.
+  for (int b = 0; b < dsp::NUM_BANDS && n >= 0 && n < (int)sizeof(json); ++b) {
+    float mean, sigma;
+    dsp::bandStats(g_bands, b, mean, sigma);
+    int m = snprintf(json + n, sizeof(json) - (size_t)n,
+      "%s{\"val\":%.4f,\"mean\":%.4f,\"sigma\":%.4f,\"level\":%.3f,\"out\":%.3f,\"gated\":%s}",
+      b ? "," : "", (double)g_bands.lastVal[b], (double)mean, (double)sigma,
+      (double)g_bands.level[b], (double)g_bands.lastOut[b], g_bands.gated[b] ? "true" : "false");
+    n = (m < 0) ? m : n + m;
+  }
+  if (n >= 0 && n < (int)sizeof(json)) {
+    // Band edges in Hz (adaptive mode moves them; fixed mode ignores them).
+    int m = snprintf(json + n, sizeof(json) - (size_t)n,
+      "],\"band_mode\":\"%s\",\"edges_hz\":[%.0f,%.0f,%.0f,%.0f,%.0f],\"tune_signal_frames\":%u}",
+      (cfg.organBandMode == BANDS_ADAPTIVE) ? "adaptive" : "fixed",
+      (double)bandtune::edgeHz(g_tune.edge[0]), (double)bandtune::edgeHz(g_tune.edge[1]),
+      (double)bandtune::edgeHz(g_tune.edge[2]), (double)bandtune::edgeHz(g_tune.edge[3]),
+      (double)bandtune::edgeHz(g_tune.edge[4]), (unsigned)g_tune.signalFrames);
+    n = (m < 0) ? m : n + m;
+  }
   if (n < 0 || n >= (int)sizeof(json)) {
     sendPlain(500, "status buffer too small");
     return;
   }
-  g_loopMaxMs = 0;   // report the worst loop time since the previous /status
+  if (!server.hasArg("peek")) g_loopMaxMs = 0;   // worst loop time since the previous (non-peek) /status
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", json);
 }

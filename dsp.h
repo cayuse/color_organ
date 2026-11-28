@@ -24,6 +24,8 @@ constexpr int   HISTORY_LEN  = 128;      // ~2 s at 62 frames/s
 constexpr int   MIN_HISTORY  = 16;
 constexpr float LOG_SCALE    = 5.0f;
 constexpr float CDF_GAMMA    = 0.8f;
+constexpr float GATE_MARGIN  = 0.01f;    // "sustained silence": band's mean log energy is within
+constexpr float GATE_SIGMA   = 0.01f;    // this of its noise floor and barely varies
 constexpr float ATTACK       = 0.35f;
 constexpr float RELEASE      = 0.12f;
 constexpr float TARGET_MEAN_LEVEL = 0.30f;
@@ -146,6 +148,10 @@ struct BandState {
   uint16_t histIndex[NUM_BANDS];
   uint16_t histCount[NUM_BANDS];
   float    levelMeanEMA;
+  // Diagnostics only (reported by /status, never read by the analyser):
+  float    lastVal[NUM_BANDS];   // log energy of the most recent frame
+  float    lastOut[NUM_BANDS];   // what the renderer was given (after auto-gain)
+  bool     gated[NUM_BANDS];     // the "sustained silence" rule zeroed this band
 
   void reset() {
     memset(history, 0, sizeof(history));
@@ -153,15 +159,48 @@ struct BandState {
       level[b] = 0.0f;
       histIndex[b] = 0;
       histCount[b] = 0;
+      lastVal[b] = 0.0f;
+      lastOut[b] = 0.0f;
+      gated[b] = false;
     }
     levelMeanEMA = EMA_INITIAL;
   }
 };
 
-static inline void updateBandLevels(BandState &s, const float energy[NUM_BANDS]) {
+// Mean and standard deviation of one band's history (the statistics the
+// auto-EQ normalises against). sigma is never zero. b is range-checked.
+static inline void bandStats(const BandState &s, int b, float &mean, float &sigma) {
+  mean = 0.0f;
+  sigma = 0.001f;
+  if (b < 0 || b >= NUM_BANDS) return;
+  int n = s.histCount[b];
+  if (n < 1) return;
+  if (n > HISTORY_LEN) n = HISTORY_LEN;
+  float variance = 0.0f;
+  for (int i = 0; i < n; ++i) mean += s.history[b][i];
+  mean /= (float)n;
+  for (int i = 0; i < n; ++i) {
+    float d = s.history[b][i] - mean;
+    variance += d * d;
+  }
+  variance /= (float)n;
+  sigma = sqrtf(variance + 1e-6f);                  // >= 0.001, never zero
+  if (!finite_f(mean)) mean = 0.0f;
+  if (!finite_f(sigma) || sigma < 0.001f) sigma = 0.001f;
+}
+
+// floorEnergy (optional) is each band's noise-floor energy in the same units as
+// energy[]; the silence gate is then relative to it instead of to zero.
+static inline void updateBandLevels(BandState &s, const float energy[NUM_BANDS],
+                                    const float *floorEnergy = nullptr) {
   for (int b = 0; b < NUM_BANDS; ++b) {
     float val = log1pf(LOG_SCALE * energy[b]);
     if (!finite_f(val) || val < 0.0f) val = 0.0f;
+    float floorVal = 0.0f;
+    if (floorEnergy) {
+      floorVal = log1pf(LOG_SCALE * floorEnergy[b]);
+      if (!finite_f(floorVal) || floorVal < 0.0f) floorVal = 0.0f;
+    }
 
     uint16_t idx = s.histIndex[b];
     if (idx >= HISTORY_LEN) idx = 0;               // defensive: never index out of range
@@ -170,21 +209,17 @@ static inline void updateBandLevels(BandState &s, const float energy[NUM_BANDS])
     if (s.histCount[b] < HISTORY_LEN) s.histCount[b]++;
 
     const int n = s.histCount[b];
-    float mean = 0.0f, variance = 0.0f;
-    for (int i = 0; i < n; ++i) mean += s.history[b][i];
-    mean /= (float)n;                               // n >= 1 here
-    for (int i = 0; i < n; ++i) {
-      float d = s.history[b][i] - mean;
-      variance += d * d;
-    }
-    variance /= (float)n;
-    float sigma = sqrtf(variance + 1e-6f);          // >= 0.001, never zero
+    float mean, sigma;
+    bandStats(s, b, mean, sigma);                   // n >= 1 here
 
     float target;
+    s.lastVal[b] = val;
+    s.gated[b] = false;
     if (n < MIN_HISTORY) {
       target = clamp01(val * 2.0f);
-    } else if (sigma < 0.01f && fabsf(mean) < 0.01f) {
+    } else if (sigma < GATE_SIGMA && mean - floorVal < GATE_MARGIN) {
       target = 0.0f;                                // sustained silence
+      s.gated[b] = true;
     } else {
       float z = (val - mean) / sigma;
       float t = clamp01((normalCDF(z) - 0.5f) * 2.0f);
@@ -211,7 +246,10 @@ static inline void applyAutoGain(BandState &s, float scaled[NUM_BANDS]) {
   if (!(gain >= GAIN_MIN)) gain = GAIN_MIN;         // also catches NaN
   if (gain > GAIN_MAX) gain = GAIN_MAX;
 
-  for (int b = 0; b < NUM_BANDS; ++b) scaled[b] = clamp01(s.level[b] * gain);
+  for (int b = 0; b < NUM_BANDS; ++b) {
+    scaled[b] = clamp01(s.level[b] * gain);
+    s.lastOut[b] = scaled[b];
+  }
 }
 
 }  // namespace dsp

@@ -42,6 +42,7 @@
 #include <esp_private/esp_flash_internal.h>   // esp_flash_set_dangerous_write_protection()
 
 #include "config.h"
+#include "bandtune.h"
 #include "timeutil.h"
 #include "colorutil.h"
 #include "dsp.h"
@@ -102,6 +103,7 @@ ArduinoFFT<float> FFT(vReal, vImag, dsp::N_SAMPLES, (float)dsp::SAMPLE_RATE);
 dsp::Tables    g_tables;
 dsp::DcBlocker g_dc;
 dsp::BandState g_bands;
+bandtune::State g_tune;      // self-tuning band edges; learned once per power-on, kept across mode changes
 
 // --- network
 bool     g_netUp = false;
@@ -357,8 +359,15 @@ void audioAnalyse(float scaled[dsp::NUM_BANDS]) {
   FFT.compute(FFTDirection::Forward);
   dsp::magnitudes(vReal, vImag);
   float energy[dsp::NUM_BANDS];
-  dsp::bandEnergies(vReal, g_tables, energy);
-  dsp::updateBandLevels(g_bands, energy);
+  if (cfg.organBandMode == BANDS_ADAPTIVE) {
+    float floorEnergy[dsp::NUM_BANDS];
+    bandtune::update(g_tune, vReal);
+    bandtune::bandEnergies(g_tune, vReal, energy, floorEnergy);
+    dsp::updateBandLevels(g_bands, energy, floorEnergy);
+  } else {
+    dsp::bandEnergies(vReal, g_tables, energy);
+    dsp::updateBandLevels(g_bands, energy);
+  }
   dsp::applyAutoGain(g_bands, scaled);
   g_frames++;
 }
@@ -755,6 +764,7 @@ void setup() {
 
   dsp::initTables(g_tables);
   g_bands.reset();
+  g_tune.reset();
   memset(g_randomMap, -1, sizeof(g_randomMap));
 
   if (!EEPROM.begin(EEPROM_SIZE)) Serial.println("ERROR: EEPROM.begin failed, settings will not persist");

@@ -22,6 +22,7 @@
 #include "../../cycler.h"
 #include "../../layout.h"
 #include "../../settings.h"
+#include "../../bandtune.h"
 
 // The same FFT library the firmware uses (its non-Arduino code path).
 #include "arduinoFFT.h"
@@ -385,6 +386,7 @@ TEST(settings_roundtrip) {
   a.gradientColors[4][2] = 9;
   a.chasePixels = 500;
   a.bandColor[3][1] = 42;
+  a.organBandMode = BANDS_FIXED;
   uint8_t img[SETTINGS_IMAGE_SIZE];
   memset(img, 0xEE, sizeof(img));
   settingsEncode(a, img);
@@ -396,6 +398,11 @@ TEST(settings_roundtrip) {
   CHECK(img[SO_SINGLE + 3] == 0xEE);
   CHECK(img[SO_RANDOM_LEGACY] == 0xEE && img[SO_RANDOM_LEGACY + 1] == 0xEE);
   CHECK(img[47] == 0xEE);
+  CHECK(img[SO_ORGAN_BANDS] == BANDS_FIXED);
+  // an image written by 2.0.x never touched byte 64: whatever is there (0x00
+  // on a fresh blob, 0xFF on erased flash) must come up as the new default
+  img[SO_ORGAN_BANDS] = 0xFF; CHECK(settingsDecode(img, b)); CHECK(b.organBandMode == BANDS_ADAPTIVE);
+  img[SO_ORGAN_BANDS] = 0x00; CHECK(settingsDecode(img, b)); CHECK(b.organBandMode == BANDS_ADAPTIVE);
 }
 
 TEST(settings_v1_image_is_read_correctly) {
@@ -427,12 +434,13 @@ TEST(settings_v1_image_is_read_correctly) {
   CHECK(s.singleColor[0] == 7 && s.singleColor[2] == 9 && s.singlePixels == 500);
   CHECK(s.chaseSpeed == 25 && s.chaseColor[1] == 5 && s.chasePixels == 10);
   CHECK(s.totalPixels == 120);
+  CHECK(s.organBandMode == BANDS_ADAPTIVE);
 }
 
 static bool settingsInRange(const Settings &s) {
   return s.mode < MODE_COUNT && s.colorOrder <= 1 && s.totalPixels >= 1 && s.totalPixels <= MAX_PIXELS &&
          s.organPixelsPerChannel >= 1 && s.organPixelsPerChannel <= ORGAN_MAX_PPC && s.organRepeats >= 1 && s.organRepeats <= ORGAN_MAX_REPEATS &&
-         s.organColorMode <= 1 && s.organVisualMode <= 1 && s.organMotionMode <= 1 &&
+         s.organColorMode <= 1 && s.organVisualMode <= 1 && s.organMotionMode <= 1 && s.organBandMode <= 1 &&
          s.cyclerSpeed >= 25 && s.cyclerSpeed <= 150 && s.cyclerPixels >= 1 && s.cyclerPixels <= MAX_PIXELS &&
          s.cyclerStyle <= 4 && s.cyclerDensity >= 10 && s.cyclerDensity <= 200 &&
          (s.cyclerDirection == 1 || s.cyclerDirection == -1) &&
@@ -472,6 +480,9 @@ struct Analyzer {
   dsp::Tables tables;
   dsp::DcBlocker dc;
   dsp::BandState bands;
+  bandtune::State tune;
+  bool adaptive = false;
+  float floorE[4] = {0, 0, 0, 0};
   float re[dsp::N_SAMPLES], im[dsp::N_SAMPLES];
   int32_t raw[dsp::N_SAMPLES];
   ArduinoFFT<float> fft;
@@ -479,6 +490,23 @@ struct Analyzer {
   Analyzer() : fft(re, im, dsp::N_SAMPLES, (float)dsp::SAMPLE_RATE) {
     dsp::initTables(tables);
     bands.reset();
+    tune.reset();
+  }
+  // several sines at once; phases[] persists across frames
+  double phases[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+  void fillMix(const float *freq, const float *amp, int n) {
+    for (int i = 0; i < dsp::N_SAMPLES; ++i) {
+      double v = 0;
+      for (int t = 0; t < n && t < 8; ++t) {
+        v += amp[t] * sin(phases[t]);
+        phases[t] += 2.0 * M_PI * freq[t] / dsp::SAMPLE_RATE;
+        if (phases[t] > 1e6) phases[t] = fmod(phases[t], 2.0 * M_PI);
+      }
+      if (v > 0.999) v = 0.999;
+      if (v < -0.999) v = -0.999;
+      int32_t s24 = (int32_t)(v * 8388607.0);
+      raw[i] = (int32_t)((uint32_t)s24 << 8);
+    }
   }
   // amplitude is a fraction of full scale (24-bit)
   void fillSine(float freq, float amplitude, float dcOffset = 0.0f) {
@@ -495,8 +523,14 @@ struct Analyzer {
     dsp::prepareFrame(raw, samples, dc, tables, re, im);
     fft.compute(FFTDirection::Forward);
     dsp::magnitudes(re, im);
-    dsp::bandEnergies(re, tables, energy);
-    dsp::updateBandLevels(bands, energy);
+    if (adaptive) {
+      bandtune::update(tune, re);
+      bandtune::bandEnergies(tune, re, energy, floorE);
+      dsp::updateBandLevels(bands, energy, floorE);
+    } else {
+      dsp::bandEnergies(re, tables, energy);
+      dsp::updateBandLevels(bands, energy);
+    }
     dsp::applyAutoGain(bands, scaled);
   }
 };
@@ -546,6 +580,42 @@ TEST(dsp_silence_goes_dark_and_beat_lights_up) {
     if (f > 300 && s[0] > peak) peak = s[0];
   }
   CHECK(peak > 0.5f);
+}
+
+TEST(dsp_band_stats_and_gate_diagnostics) {
+  // bandStats() is what updateBandLevels() normalises against and what /status
+  // reports; it must match a brute-force computation and be safe on bad input.
+  Analyzer a;
+  float e[4], s[4];
+  for (int f = 0; f < 50; ++f) { a.fillSine(1000.0f, (float)(f % 7) * 0.05f + 0.02f); a.frame(dsp::N_SAMPLES, e, s); }
+  for (int b = 0; b < 4; ++b) {
+    int n = a.bands.histCount[b];
+    CHECK(n == 50);
+    double mean = 0, var = 0;
+    for (int i = 0; i < n; ++i) mean += a.bands.history[b][i];
+    mean /= n;
+    for (int i = 0; i < n; ++i) { double d = a.bands.history[b][i] - mean; var += d * d; }
+    var /= n;
+    float m, sg;
+    dsp::bandStats(a.bands, b, m, sg);
+    CHECK(fabsf(m - (float)mean) < 1e-4f);
+    CHECK(fabsf(sg - (float)sqrt(var + 1e-6)) < 1e-4f);
+    CHECK(sg >= 0.001f);
+    CHECK(a.bands.lastVal[b] == log1pf(dsp::LOG_SCALE * e[b]) || (e[b] == 0.0f && a.bands.lastVal[b] == 0.0f));
+    CHECK(a.bands.lastOut[b] == s[b]);
+  }
+  // The 1 kHz tone lands in band 2: that band is never gated while it plays...
+  CHECK(!a.bands.gated[2]);
+  // ...and every band is gated after sustained silence.
+  for (int f = 0; f < 600; ++f) { memset(a.raw, 0, sizeof(a.raw)); a.frame(dsp::N_SAMPLES, e, s); }
+  for (int b = 0; b < 4; ++b) { CHECK(a.bands.gated[b]); CHECK(a.bands.lastOut[b] < 0.01f); }
+  // Out-of-range band or empty history: harmless defaults.
+  float m, sg;
+  dsp::bandStats(a.bands, -1, m, sg); CHECK(m == 0.0f && sg == 0.001f);
+  dsp::bandStats(a.bands, 4, m, sg);  CHECK(m == 0.0f && sg == 0.001f);
+  a.bands.reset();
+  dsp::bandStats(a.bands, 0, m, sg);  CHECK(m == 0.0f && sg == 0.001f);
+  CHECK(!a.bands.gated[0] && a.bands.lastVal[0] == 0.0f && a.bands.lastOut[0] == 0.0f);
 }
 
 TEST(dsp_outputs_always_in_range_under_random_audio) {
@@ -611,6 +681,182 @@ TEST(dsp_long_run_stability) {
   CHECK(earlyPeak > 0.5f);
   CHECK(fabsf(earlyPeak - latePeak) < 0.05f);
   CHECK(std::isfinite(a.dc.prevX) && std::isfinite(a.dc.prevY) && fabsf(a.dc.prevY) < 4.0f);
+}
+
+// ============================================================================ band tuning
+static void fillBins(float *mag, float value) { for (int k = 0; k < dsp::N_BINS; ++k) mag[k] = value; }
+
+TEST(bandtune_enforce_makes_any_edges_legal) {
+  std::mt19937 rng(3);
+  for (int iter = 0; iter < 100000; ++iter) {
+    float e[bandtune::N_EDGES];
+    for (auto &v : e) {
+      switch (rng() % 6) {
+        case 0: v = NAN; break;
+        case 1: v = INFINITY; break;
+        case 2: v = -INFINITY; break;
+        case 3: v = -(float)(rng() % 1000); break;
+        case 4: v = (float)(rng() % 1000); break;
+        default: v = (float)(rng() % 1280) / 10.0f; break;
+      }
+    }
+    bandtune::enforceEdges(e);
+    CHECK(bandtune::edgesValid(e));
+  }
+  float d[bandtune::N_EDGES];
+  memcpy(d, bandtune::DEFAULT_EDGE, sizeof(d));
+  CHECK(bandtune::edgesValid(d));
+  bandtune::enforceEdges(d);
+  CHECK(memcmp(d, bandtune::DEFAULT_EDGE, sizeof(d)) == 0);   // legal input is untouched
+}
+
+TEST(bandtune_flat_spectrum_splits_by_tilted_quantiles) {
+  bandtune::State s;
+  s.reset();
+  float mag[dsp::N_BINS];
+  // flat spectrum, flickering so the floor sits below it and the frames count as signal
+  for (int f = 0; f < 30000; ++f) { fillBins(mag, (f & 1) ? 1.0f : 0.1f); bandtune::update(s, mag); }
+  CHECK(bandtune::edgesValid(s.edge));
+  // brute-force expectation in double: floor = 0.1, average ~0.55, weight k^0.5
+  double x[dsp::N_BINS], total = 0;
+  x[0] = 0;
+  for (int k = 1; k < dsp::N_BINS; ++k) { x[k] = sqrt((double)k); total += x[k]; }
+  for (int i = 0; i < bandtune::N_EDGES; ++i) {
+    double want = bandtune::QUANTILE[i] * total, cum = 0;
+    int k = 1;
+    while (k < dsp::N_BINS && cum + x[k] < want) { cum += x[k]; ++k; }
+    double expect = (k >= dsp::N_BINS) ? bandtune::HIGH_EDGE : k + (want - cum) / x[k];
+    if (expect < bandtune::LOW_EDGE) expect = bandtune::LOW_EDGE;
+    CHECK(fabs(s.edge[i] - expect) < 1.0);   // within one bin after settling
+  }
+  // all five edges really moved off their defaults
+  int moved = 0;
+  for (int i = 0; i < bandtune::N_EDGES; ++i) if (fabsf(s.edge[i] - bandtune::DEFAULT_EDGE[i]) > 0.5f) ++moved;
+  CHECK(moved >= 4);
+}
+
+TEST(bandtune_follows_the_music_and_subtracts_the_floor) {
+  bandtune::State s;
+  s.reset();
+  float mag[dsp::N_BINS];
+  std::mt19937 rng(11);
+  auto play = [&](int lo, int hi, int frames) {
+    for (int f = 0; f < frames; ++f) {
+      fillBins(mag, 0.01f);                              // constant mic noise everywhere
+      for (int k = lo; k <= hi; ++k) mag[k] = 0.2f + (float)(rng() % 100) / 100.0f;   // music, fluctuating
+      bandtune::update(s, mag);
+      CHECK(bandtune::edgesValid(s.edge));
+    }
+  };
+  play(2, 20, 20000);
+  float low[bandtune::N_EDGES];
+  memcpy(low, s.edge, sizeof(low));
+  // every edge lies inside the region that carries music, not in the noise
+  CHECK(low[0] >= 1.5f && low[0] < 6.0f);
+  CHECK(low[bandtune::N_EDGES - 1] > 17.0f && low[bandtune::N_EDGES - 1] <= 21.5f);
+  play(30, 100, 40000);
+  for (int i = 0; i < bandtune::N_EDGES; ++i) CHECK(s.edge[i] > low[i] + 5.0f);   // all moved up
+  CHECK(s.edge[0] >= 28.0f && s.edge[bandtune::N_EDGES - 1] <= 101.5f);
+  // Silence (noise only) freezes the edges exactly.
+  float frozen[bandtune::N_EDGES];
+  memcpy(frozen, s.edge, sizeof(frozen));
+  for (int f = 0; f < 20000; ++f) { fillBins(mag, 0.01f); CHECK(!bandtune::update(s, mag)); }
+  CHECK(memcmp(frozen, s.edge, sizeof(frozen)) == 0);
+  // The band energies see the music above the noise, and the floor estimate is the noise.
+  float e[4], fl[4];
+  fillBins(mag, 0.01f);
+  for (int k = 30; k <= 100; ++k) mag[k] = 0.5f;
+  bandtune::bandEnergies(s, mag, e, fl);
+  for (int b = 0; b < 4; ++b) { CHECK(e[b] > 0.3f); CHECK(fl[b] >= 0.0f && fl[b] < 0.05f); }
+  float hz0 = bandtune::edgeHz(s.edge[0]);
+  CHECK(hz0 > 1700.0f && hz0 < 2200.0f);   // 2% of the energy into bins 30..100, i.e. bin ~32
+}
+
+TEST(bandtune_energies_match_edges_and_are_bounded) {
+  bandtune::State s;
+  s.reset();
+  float mag[dsp::N_BINS], e[4], fl[4];
+  // a single lit bin lands in exactly the band whose edges contain it
+  for (int k = 1; k < dsp::N_BINS; ++k) {
+    fillBins(mag, 0.0f);
+    mag[k] = 1.0f;
+    bandtune::bandEnergies(s, mag, e, fl);
+    int expect = -1;
+    for (int b = 0; b < 4; ++b) if ((float)k + 0.5f >= s.edge[b] && (float)k + 0.5f < s.edge[b + 1]) expect = b;
+    int best = 0;
+    for (int b = 1; b < 4; ++b) if (e[b] > e[best]) best = b;
+    if (expect < 0) { for (int b = 0; b < 4; ++b) CHECK(e[b] <= 0.5f); }   // outside every band: at most a cut bin
+    else CHECK(best == expect);
+    for (int b = 0; b < 4; ++b) CHECK(e[b] >= 0.0f && e[b] <= 1.0f && fl[b] == 0.0f);
+  }
+  // garbage in: finite, non-negative out, and the state stays legal
+  std::mt19937 rng(5);
+  for (int f = 0; f < 20000; ++f) {
+    for (int k = 0; k < dsp::N_BINS; ++k) {
+      switch (rng() % 8) {
+        case 0: mag[k] = NAN; break;
+        case 1: mag[k] = INFINITY; break;
+        case 2: mag[k] = -1.0f; break;
+        case 3: mag[k] = 1e30f; break;
+        default: mag[k] = (float)(rng() % 1000) / 10.0f; break;
+      }
+    }
+    if (f == 7000) { s.spec[5] = NAN; s.floor[9] = -INFINITY; s.edge[2] = NAN; s.signalFrames = 0xFFFF; }
+    bandtune::update(s, mag);
+    bandtune::bandEnergies(s, mag, e, fl);
+    CHECK(bandtune::edgesValid(s.edge));
+    for (int b = 0; b < 4; ++b) CHECK(std::isfinite(e[b]) && e[b] >= 0.0f && std::isfinite(fl[b]) && fl[b] >= 0.0f);
+  }
+  for (int k = 0; k < dsp::N_BINS; ++k) CHECK(std::isfinite(s.spec[k]) && std::isfinite(s.floor[k]) && s.floor[k] >= 0.0f);
+}
+
+TEST(bandtune_long_run_stays_bounded) {
+  // ~3 hours of broadband audio: edges legal every frame, state finite at the end.
+  bandtune::State s;
+  s.reset();
+  std::mt19937 rng(99);
+  float mag[dsp::N_BINS];
+  for (int f = 0; f < 700000; ++f) {
+    float loud = (f % 4000 < 2000) ? 1.0f : 0.05f;      // songs and pauses
+    for (int k = 0; k < dsp::N_BINS; ++k) mag[k] = loud * (float)(rng() % 1000) / (1000.0f * sqrtf((float)(k + 1)));
+    bandtune::update(s, mag);
+    if ((f & 1023) == 0) CHECK(bandtune::edgesValid(s.edge));
+  }
+  CHECK(bandtune::edgesValid(s.edge));
+  for (int k = 0; k < dsp::N_BINS; ++k) CHECK(std::isfinite(s.spec[k]) && std::isfinite(s.floor[k]));
+}
+
+TEST(dsp_adaptive_bands_separate_real_tones) {
+  // Broadband "music" through the whole analyser: the edges must adapt, and a
+  // tone placed inside each resulting band must light that band the most.
+  Analyzer a;
+  a.adaptive = true;
+  std::mt19937 rng(21);
+  float e[4], s[4];
+  const float freq[8] = {60, 110, 250, 500, 900, 1800, 3200, 5000};
+  for (int f = 0; f < 6000; ++f) {
+    float amp[8];
+    for (int t = 0; t < 8; ++t) amp[t] = ((rng() % 4) == 0) ? 0.0f : 0.08f / sqrtf(freq[t] / 60.0f) * (float)(rng() % 100) / 50.0f;
+    a.fillMix(freq, amp, 8);
+    a.frame(dsp::N_SAMPLES, e, s);
+    CHECK(bandtune::edgesValid(a.tune.edge));
+  }
+  int moved = 0;
+  for (int i = 0; i < bandtune::N_EDGES; ++i) if (fabsf(a.tune.edge[i] - bandtune::DEFAULT_EDGE[i]) > 0.5f) ++moved;
+  CHECK(moved >= 3);
+  for (int b = 0; b < 4; ++b) {
+    float hz = bandtune::edgeHz(0.5f * (a.tune.edge[b] + a.tune.edge[b + 1]));
+    float en[4], sc[4];
+    for (int f = 0; f < 20; ++f) { a.fillSine(hz, 0.25f); dsp::prepareFrame(a.raw, dsp::N_SAMPLES, a.dc, a.tables, a.re, a.im);
+      a.fft.compute(FFTDirection::Forward); dsp::magnitudes(a.re, a.im); bandtune::bandEnergies(a.tune, a.re, en, a.floorE); }
+    (void)sc;
+    int best = 0;
+    for (int i = 1; i < 4; ++i) if (en[i] > en[best]) best = i;
+    CHECK(best == b);
+  }
+  // and sustained silence still goes dark through the floor-relative gate
+  for (int f = 0; f < 600; ++f) { memset(a.raw, 0, sizeof(a.raw)); a.frame(dsp::N_SAMPLES, e, s); }
+  for (int b = 0; b < 4; ++b) CHECK(s[b] < 0.01f && a.bands.gated[b]);
 }
 
 int main() {
