@@ -35,5 +35,16 @@ def main(path):
         print(f"  b{b}   {100*sum(gated)/n:6.1f}  {100*sum(1 for o in out if o > 0.1)/n:8.1f}         "
               f"{st.mean(out):5.2f}    {st.pstdev(out):5.2f}     {st.mean(sig):6.3f}     {changes}")
 
+    if "song" in rows[0] and any(r["song"] for r in rows):
+        print("per song: samples, active% per band, muted% per band")
+        songs = []
+        for r in rows:
+            if not songs or songs[-1][0] != r["song"]: songs.append([r["song"], []])
+            songs[-1][1].append(r)
+        for name, rs in songs:
+            act = " ".join(f"{100*sum(1 for r in rs if float(r[f'b{b}_out']) > 0.1)/len(rs):3.0f}" for b in range(4))
+            mut = " ".join(f"{100*sum(int(r[f'b{b}_gated']) for r in rs)/len(rs):3.0f}" for b in range(4))
+            print(f"  {(name or '(unknown)')[:40]:40s} {len(rs):4d}  {act}   {mut}")
+
 if __name__ == "__main__":
     main(sys.argv[1] if len(sys.argv) > 1 else "build/playlog_session1.csv")
