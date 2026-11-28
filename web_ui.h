@@ -442,8 +442,18 @@ void pageSelect(const char *label, const char *arg, const char *const *names, in
 
 void sendRooflinePage() {
   pageHead("Roofline - vTree-mini", "Roofline");
-  pageModeStatus(MODE_ROOFLINE, "Roofline pattern running", "/roofline", "cycler-btn", "ROOFLINE");
-  pageModeStatus(MODE_ROOFLINE_SHOW, "Roofline show running (scenes rotate)", "/roofline?show=1", "cycler-btn", "ROOFLINE SHOW");
+  // Two modes share this page; say plainly which one is running.
+  const Mode em = effectiveMode();
+  page.print("<div class='status'>");
+  if (em == MODE_ROOFLINE_SHOW) page.print("Status: Active - <b>Show</b> (rotating the ticked scenes)");
+  else if (em == MODE_ROOFLINE) page.print("Status: Active - <b>Pattern</b> (your picks below)");
+  else page.print("Status: Inactive");
+  page.print("</div><p>");
+  if (em != MODE_ROOFLINE)
+    page.print("<button class='cycler-btn' onclick=\"window.location.href='/roofline?switch=1'\">Switch to PATTERN</button> ");
+  if (em != MODE_ROOFLINE_SHOW)
+    page.print("<button class='cycler-btn' onclick=\"window.location.href='/roofline?show=1'\">Switch to SHOW</button>");
+  page.print("</p>");
   pageHint("Pattern shows one pick from each list below. Show rotates through the scenes ticked at the bottom, "
            "using the same colours, bulbs per colour, gap and spacing.");
 
