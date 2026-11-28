@@ -30,10 +30,6 @@
 // ---------------------------------------------------------------- timing
 #define MODE_SWITCH_RED_MS        1000u
 #define SELF_TEST_MS              1500u
-#define MAPPING_FLASH_ON_MS       100u
-#define MAPPING_FLASH_OFF_MS      650u
-#define MAPPING_FLASH_CYCLES      20
-#define MAPPING_IDLE_TIMEOUT_MS   600000u  // leave mapping mode after 10 min of API silence
 #define RESHUFFLE_INTERVAL_MS     10000u
 #define SETTINGS_COMMIT_DELAY_MS  1500u    // coalesce flash writes
 #define WIFI_RETRY_INTERVAL_MS    60000u
@@ -53,7 +49,7 @@ enum Mode : uint8_t {
   MODE_OFF = 0,
   MODE_COLOR_ORGAN = 1,
   MODE_CYCLER = 2,
-  MODE_PIXEL_CHASE = 3,
+  // 3 was PIXEL_CHASE (removed in 2.2; the number stays reserved so saved modes keep their meaning)
   MODE_SINGLE_COLOR = 4,
   MODE_RANDOM_COLOR_ORGAN = 5,
   MODE_ROOFLINE = 6,          // one pick per axis (roofline.h)
@@ -65,6 +61,14 @@ static inline bool modeIsAudio(uint8_t m) {
   return m == MODE_COLOR_ORGAN || m == MODE_RANDOM_COLOR_ORGAN;
 }
 
+static inline bool modeExists(uint8_t m) {
+  return m < MODE_COUNT && m != 3;
+}
+
 static inline Mode modeNext(uint8_t m) {
-  return (Mode)((m + 1u < MODE_COUNT) ? (m + 1u) : 0u);
+  for (int guard = 0; guard < MODE_COUNT; ++guard) {
+    m = (uint8_t)((m + 1u < MODE_COUNT) ? (m + 1u) : 0u);
+    if (modeExists(m)) return (Mode)m;
+  }
+  return MODE_OFF;
 }

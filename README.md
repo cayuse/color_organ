@@ -47,7 +47,6 @@ bass-heavy vs. bright tracks with no manual tuning.
 - **WiFi web UI** for live config (colors, pixel count, mode, brightness)
 - Settings **persisted to EEPROM**
 - **OTA updates** — both Arduino IDE and an in-browser web uploader
-- LED-mapping hooks for a companion 3D LED-mapping project
 - **Built to stay up**: loop watchdog, self-recovering mic driver, non-blocking
   WiFi, crash-loop safe mode, and a health report at `/status`
 

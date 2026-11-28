@@ -73,21 +73,12 @@ bool     g_safeMode = false;
 
 // --- animation state
 uint16_t g_cyclerTime = 0;            // wraps at CYCLER_TIMEBASE_PERIOD
-uint16_t g_chaseIndex = 0;
 bool     g_reshuffleNow = true;
 uint32_t g_lastReshuffle = 0;
 int8_t   g_randomMap[MAX_PIXELS];     // pixel -> band, or -1
 uint16_t g_scratch[MAX_PIXELS];       // shared work buffer (loop task only)
 
 // --- LED mapper state
-bool     g_mappingMode = false;
-int      g_mappingIndex = -1;
-Mode     g_mappingPreviousMode = MODE_OFF;
-bool     g_mappingFlashActive = false;
-bool     g_mappingFlashOn = false;
-uint32_t g_mappingFlashChanged = 0;
-int      g_mappingFlashCycles = 0;
-uint32_t g_mappingLastActivity = 0;
 
 // --- audio
 i2s_chan_handle_t g_i2sRx = nullptr;
@@ -401,7 +392,6 @@ void enterMode(Mode m) {
   pendingMode = m;
   modeSwitching = false;
   g_cyclerTime = 0;
-  g_chaseIndex = 0;
   g_reshuffleNow = true;
   g_forceDraw = true;
   g_roof.reset(esp_random());
@@ -434,15 +424,6 @@ void switchMode(Mode m) {
 // UI entry point: no-op if that mode is already selected, so a repeated or
 // replayed request cannot restart the red feedback.
 void requestMode(Mode m) {
-  if (g_mappingMode) {
-    // An explicit mode request from the UI ends a (possibly abandoned) mapping
-    // session. v1 showed the red feedback here and then never left it.
-    g_mappingMode = false;
-    g_mappingFlashActive = false;
-    g_mappingIndex = -1;
-    switchMode(m);
-    return;
-  }
   if (effectiveMode() == m) return;
   switchMode(m);
 }
@@ -453,90 +434,10 @@ void applyStripChange() {
   stripConfigure();
   g_reshuffleNow = true;
   settingsMarkDirty();
-  if (!g_mappingMode) beginModeSwitch(effectiveMode());   // red feedback, then restart the mode
+  beginModeSwitch(effectiveMode());   // red feedback, then restart the mode
 }
 
 // ============================================================================
-// LED MAPPER SUPPORT
-// ============================================================================
-void mappingSetLed(bool on) {
-  if (g_mappingIndex < 0) return;
-  // Bright green, the colour the mapper's camera looks for. (v1 swapped red and
-  // green here to compensate for strips left on the wrong colour-order setting.)
-  strip->setPixelColor((uint16_t)g_mappingIndex, on ? strip->Color(0, 255, 0) : 0);   // bounds-checked by the library
-  stripShow();
-}
-
-void mappingStopFlash() {
-  g_mappingFlashActive = false;
-  g_mappingFlashOn = false;
-  g_mappingFlashCycles = 0;
-  mappingSetLed(false);
-}
-
-void mappingStart(int count) {
-  (void)count;
-  if (!g_mappingMode) g_mappingPreviousMode = effectiveMode();
-  g_mappingMode = true;
-  g_mappingIndex = -1;
-  g_mappingLastActivity = millis();
-  modeSwitching = false;
-  audioStop();
-  mappingStopFlash();
-  stripBlank();
-}
-
-void mappingLightOn(int index) {
-  g_mappingLastActivity = millis();
-  stripBlank();
-  g_mappingIndex = index;
-  g_mappingFlashActive = true;
-  g_mappingFlashOn = true;
-  g_mappingFlashCycles = MAPPING_FLASH_CYCLES - 1;
-  g_mappingFlashChanged = millis();
-  mappingSetLed(true);          // first flash starts immediately
-}
-
-void mappingNext() {
-  g_mappingLastActivity = millis();
-  mappingStopFlash();
-  stripBlank();
-  g_mappingIndex = -1;
-}
-
-void mappingStop() {
-  mappingStopFlash();
-  stripBlank();
-  g_mappingMode = false;
-  g_mappingIndex = -1;
-  if (g_mappingPreviousMode != MODE_OFF) {
-    switchMode(g_mappingPreviousMode);
-  } else {
-    enterMode(MODE_OFF);
-  }
-}
-
-void mappingUpdate(uint32_t now) {
-  if (elapsed(now, g_mappingLastActivity, MAPPING_IDLE_TIMEOUT_MS)) {
-    Serial.println("Mapping mode idle too long, leaving it");
-    mappingStop();
-    return;
-  }
-  if (!g_mappingFlashActive || g_mappingIndex < 0) return;
-  uint32_t interval = g_mappingFlashOn ? MAPPING_FLASH_ON_MS : MAPPING_FLASH_OFF_MS;
-  if (!elapsed(now, g_mappingFlashChanged, interval)) return;
-  g_mappingFlashChanged = now;
-  if (g_mappingFlashOn) {
-    g_mappingFlashOn = false;
-    mappingSetLed(false);
-    if (g_mappingFlashCycles <= 0) g_mappingFlashActive = false;
-  } else {
-    g_mappingFlashOn = true;
-    g_mappingFlashCycles--;
-    mappingSetLed(true);
-  }
-}
-
 // ============================================================================
 // MODE RENDERERS
 // ============================================================================
@@ -618,17 +519,6 @@ void drawCycler() {
   stripShow();
 }
 
-void drawPixelChase() {
-  const int n = strip->numPixels();
-  if (n < 1) return;
-  if (g_chaseIndex >= n) g_chaseIndex = 0;
-  strip->clear();
-  strip->setPixelColor(g_chaseIndex, scale8(cfg.chaseColor[0], cfg.brightness), scale8(cfg.chaseColor[1], cfg.brightness),
-                       scale8(cfg.chaseColor[2], cfg.brightness));
-  g_chaseIndex = (uint16_t)((g_chaseIndex + 1) % n);
-  stripShow();
-}
-
 void drawSingleColor() {
   stripFill(scale8(cfg.singleColor[0], cfg.brightness), scale8(cfg.singleColor[1], cfg.brightness),
             scale8(cfg.singleColor[2], cfg.brightness));
@@ -676,9 +566,6 @@ void runMode(uint32_t now) {
       break;
     case MODE_CYCLER:
       if (frameDue(now, cfg.cyclerSpeed)) drawCycler();
-      break;
-    case MODE_PIXEL_CHASE:
-      if (frameDue(now, cfg.chaseSpeed)) drawPixelChase();
       break;
     case MODE_SINGLE_COLOR:
       // Re-sent 10x a second so a glitched pixel heals itself.
@@ -884,7 +771,7 @@ void loop() {
 
   if (g_otaRecover) {
     g_otaRecover = false;
-    if (!g_mappingMode) enterMode(effectiveMode());
+    enterMode(effectiveMode());
   }
 
   if (g_safeMode && elapsed(now, 0, SAFE_MODE_RETRY_MS)) {
@@ -892,22 +779,18 @@ void loop() {
     // saved mode again (a burst of brownouts must not leave the lights off
     // until somebody notices). If it crashes again the cycle simply repeats.
     g_safeMode = false;
-    if (!g_mappingMode && effectiveMode() == MODE_OFF) enterMode((Mode)cfg.mode);
+    if (effectiveMode() == MODE_OFF) enterMode((Mode)cfg.mode);
   }
 
 #if BUTTON_ENABLED
   if (g_button.update(digitalRead(BUTTON_PIN) == LOW, now, BUTTON_HOLD_MS, BUTTON_LOCKOUT_MS)) {
-    if (g_mappingMode) {
-      mappingStop();
-    } else if (!modeSwitching) {    // a press during the red feedback is ignored
+    if (!modeSwitching) {           // a press during the red feedback is ignored
       switchMode(modeNext(currentMode));
     }
   }
 #endif
 
-  if (g_mappingMode) {
-    mappingUpdate(now);
-  } else if (modeSwitching) {
+  if (modeSwitching) {
     if (elapsed(now, modeSwitchTime, MODE_SWITCH_RED_MS)) enterMode(pendingMode);
   } else {
     runMode(now);

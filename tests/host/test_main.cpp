@@ -385,7 +385,6 @@ TEST(settings_roundtrip) {
   a.cyclerDirection = -1;
   a.cyclerPixels = 321;
   a.gradientColors[4][2] = 9;
-  a.chasePixels = 500;
   a.bandColor[3][1] = 42;
   a.organBandMode = BANDS_FIXED;
   a.roofOverlay = roofline::OV_SNOWFALL; a.roofColor[4][1] = 33; a.roofShowMask = 0x2A5; a.roofShowDwellS = 77;
@@ -435,7 +434,7 @@ TEST(settings_v1_image_is_read_correctly) {
   CHECK(s.cyclerDirection == -1 && s.gradientNumColors == 5 && s.gradientPixelsPerSegment == 12);
   CHECK(s.gradientColors[0][0] == 9 && s.gradientBlendMode == GRADIENT_BLEND_RGB);
   CHECK(s.singleColor[0] == 7 && s.singleColor[2] == 9 && s.singlePixels == 500);
-  CHECK(s.chaseSpeed == 25 && s.chaseColor[1] == 5 && s.chasePixels == 10);
+  CHECK(img[56] == 25 && img[57] == 4);                 // legacy chase bytes are left alone
   CHECK(s.totalPixels == 120);
   CHECK(s.organBandMode == BANDS_ADAPTIVE);
   CHECK(s.roofSource == roofline::SRC_BLOCKS && s.roofShowMask == 0x3FFF && s.roofShowDwellS == 30);   // v2.2 defaults
@@ -450,7 +449,7 @@ static bool settingsInRange(const Settings &s) {
          (s.cyclerDirection == 1 || s.cyclerDirection == -1) &&
          s.gradientNumColors >= 2 && s.gradientNumColors <= 5 && s.gradientPixelsPerSegment <= 20 &&
          s.gradientBlendMode <= 1 && s.singlePixels >= 1 && s.singlePixels <= MAX_PIXELS &&
-         s.chaseSpeed >= 25 && s.chaseSpeed <= 150 && s.chasePixels >= 1 && s.chasePixels <= MAX_PIXELS &&
+         modeExists(s.mode) &&
          s.roofSource < roofline::SRC_COUNT && s.roofColorMotion < roofline::CM_COUNT && s.roofBrightMotion < roofline::BM_COUNT &&
          s.roofDirection < roofline::DIR_COUNT && s.roofOverlay < roofline::OV_COUNT &&
          s.roofNumColors >= 1 && s.roofNumColors <= roofline::MAX_COLORS && s.roofDots >= 1 && s.roofDots <= 90 &&
@@ -727,9 +726,17 @@ TEST(mode_helpers) {
   CHECK(modeIsAudio(MODE_COLOR_ORGAN) && modeIsAudio(MODE_RANDOM_COLOR_ORGAN));
   CHECK(!modeIsAudio(MODE_OFF) && !modeIsAudio(MODE_CYCLER) && !modeIsAudio(MODE_ROOFLINE) && !modeIsAudio(MODE_ROOFLINE_SHOW) && !modeIsAudio(200));
   Mode m = MODE_OFF;
-  for (int i = 0; i < MODE_COUNT; ++i) { CHECK(m < MODE_COUNT); m = modeNext(m); }
-  CHECK(m == MODE_OFF);
-  CHECK(modeNext(250) == MODE_OFF);
+  int existing = 0;
+  for (int i = 0; i < MODE_COUNT; ++i) if (modeExists((uint8_t)i)) ++existing;
+  CHECK(existing == MODE_COUNT - 1 && !modeExists(3) && !modeExists(MODE_COUNT));
+  for (int i = 0; i < existing; ++i) { CHECK(modeExists(m)); m = modeNext(m); }
+  CHECK(m == MODE_OFF);                                   // one full lap skips the retired number
+  CHECK(modeNext(250) == MODE_OFF && modeNext(2) == MODE_SINGLE_COLOR);
+  Settings s;
+  settingsDefaults(s);
+  s.mode = 3;
+  settingsSanitize(s);
+  CHECK(s.mode == MODE_OFF);                              // a saved pixel-chase mode falls back to off
 }
 
 // ============================================================================ DSP

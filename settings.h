@@ -33,7 +33,7 @@ enum : uint8_t {
                            // numColors, pixelsPerSeg, 5 x RGB (31..45), blend (46)
   SO_SINGLE         = 48,  // r, g, b, (legacy), pixels u16
   SO_RANDOM_LEGACY  = 54,  // u16, unused
-  SO_CHASE          = 56,  // speed, r, g, b, pixels u16
+  SO_CHASE          = 56,  // legacy pixel chase (removed in 2.2): 6 bytes preserved untouched
   SO_TOTAL_PIXELS   = 62,  // u16 LE
   SO_ORGAN_BANDS    = 64,  // band tuning mode (v2.1; 0 = adaptive so older images get the new default)
   SO_ROOF           = 65,  // v2.2: source, colorMotion, brightMotion, direction, overlay, numColors,
@@ -81,9 +81,6 @@ struct Settings {
   uint8_t  singleColor[3];
   uint16_t singlePixels;           // stored for compatibility
 
-  uint8_t  chaseSpeed;             // 25..150 ms
-  uint8_t  chaseColor[3];
-  uint16_t chasePixels;            // stored for compatibility
 };
 
 static const uint8_t BAND_COLOR_DEFAULT[dsp::NUM_BANDS][3] = {
@@ -130,9 +127,6 @@ static inline void settingsDefaults(Settings &s) {
   s.gradientBlendMode = GRADIENT_BLEND_HSV;
   s.singleColor[0] = 255; s.singleColor[1] = 0; s.singleColor[2] = 0;
   s.singlePixels = DEFAULT_PIXELS;
-  s.chaseSpeed = 50;
-  s.chaseColor[0] = 0; s.chaseColor[1] = 255; s.chaseColor[2] = 0;
-  s.chasePixels = 10;
 }
 
 // The roofline mode's view of the settings. totalPixels/brightness are filled
@@ -154,7 +148,7 @@ static inline void wrU16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p
 static inline void settingsSanitize(Settings &s) {
   Settings d;
   settingsDefaults(d);
-  if (s.mode >= MODE_COUNT) s.mode = d.mode;
+  if (!modeExists(s.mode)) s.mode = d.mode;
   if (s.colorOrder > COLOR_ORDER_RGB) s.colorOrder = d.colorOrder;
   if (s.totalPixels < 1 || s.totalPixels > MAX_PIXELS) s.totalPixels = d.totalPixels;
   if (s.organPixelsPerChannel < 1 || s.organPixelsPerChannel > ORGAN_MAX_PPC) s.organPixelsPerChannel = d.organPixelsPerChannel;
@@ -183,8 +177,6 @@ static inline void settingsSanitize(Settings &s) {
   if (s.gradientPixelsPerSegment > 20) s.gradientPixelsPerSegment = d.gradientPixelsPerSegment;
   if (s.gradientBlendMode > GRADIENT_BLEND_RGB) s.gradientBlendMode = d.gradientBlendMode;
   if (s.singlePixels < 1 || s.singlePixels > MAX_PIXELS) s.singlePixels = d.singlePixels;
-  if (s.chaseSpeed < 25 || s.chaseSpeed > 150) s.chaseSpeed = d.chaseSpeed;
-  if (s.chasePixels < 1 || s.chasePixels > MAX_PIXELS) s.chasePixels = d.chasePixels;
 }
 
 // Decode an image. Returns false (and leaves defaults in `s`) if the image has
@@ -231,9 +223,6 @@ static inline bool settingsDecode(const uint8_t *img, Settings &s) {
   memcpy(s.singleColor, img + SO_SINGLE, 3);
   s.singlePixels = rdU16(img + SO_SINGLE + 4);
 
-  s.chaseSpeed = img[SO_CHASE + 0];
-  memcpy(s.chaseColor, img + SO_CHASE + 1, 3);
-  s.chasePixels = rdU16(img + SO_CHASE + 4);
 
   settingsSanitize(s);
   return true;
@@ -275,9 +264,6 @@ static inline void settingsEncode(const Settings &s, uint8_t *img) {
   memcpy(img + SO_SINGLE, s.singleColor, 3);
   wrU16(img + SO_SINGLE + 4, s.singlePixels);
 
-  img[SO_CHASE + 0] = s.chaseSpeed;
-  memcpy(img + SO_CHASE + 1, s.chaseColor, 3);
-  wrU16(img + SO_CHASE + 4, s.chasePixels);
 }
 
 // Compile-time proof that the fields fit and do not overlap the next field.

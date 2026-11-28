@@ -74,8 +74,6 @@ const char COMMON_CSS[] =
   ".off-btn:hover { background: #da190b; }"
   ".cycler-btn { background: #2196F3; }"
   ".cycler-btn:hover { background: #0b7dda; }"
-  ".pixelchase-btn { background: #9C27B0; }"
-  ".pixelchase-btn:hover { background: #7B1FA2; }"
   ".singlecolor-btn { background: #9C27B0; }"
   ".singlecolor-btn:hover { background: #7B1FA2; }"
   ".status { margin: 20px; padding: 10px; background: #333; border-radius: 5px; }"
@@ -129,7 +127,7 @@ void pageHex(const uint8_t rgb[3]) {
 // "Status: Active ..." or the inactive notice plus a switch button.
 void pageModeStatus(Mode m, const char *activeText, const char *path, const char *cssClass,
                     const char *label) {
-  if (effectiveMode() == m && !g_mappingMode) {
+  if (effectiveMode() == m) {
     page.print("<div class='status'>Status: Active - ");
     page.print(activeText);
     page.print("</div>");
@@ -248,7 +246,7 @@ void finishRequest(const char *path, void (*sendPage)()) {
 
 // ---------------------------------------------------------------- pages
 void pageModeButton(Mode m, const char *cssClass, const char *href, const char *label) {
-  bool cur = (effectiveMode() == m) && !g_mappingMode;
+  bool cur = (effectiveMode() == m);
   page.printf("<button class='%s%s' onclick=\"window.location.href='%s'\">%s%s</button><br>",
               cssClass, cur ? " cur" : "", href, label, cur ? " (running)" : "");
 }
@@ -260,15 +258,11 @@ void sendRootPage() {
                "so it started with the LEDs off. Pick a mode to resume, and check "
                "<a href='/status' style='color:#fff'>/status</a> for the reset reason.</div>");
   }
-  if (g_mappingMode) {
-    page.print("<div class='status'>LED mapping in progress - modes are paused</div>");
-  }
 
   page.print("<p>Select a mode:</p>");
   pageModeButton(MODE_OFF, "off-btn", "/off?switch=1", "OFF");
   pageModeButton(MODE_COLOR_ORGAN, "", "/colororgan", "COLOR ORGAN");
   pageModeButton(MODE_CYCLER, "cycler-btn", "/cycler", "CYCLER");
-  pageModeButton(MODE_PIXEL_CHASE, "pixelchase-btn", "/pixelchase", "PIXEL CHASE");
   pageModeButton(MODE_SINGLE_COLOR, "singlecolor-btn", "/singlecolor", "SINGLE COLOR");
   pageModeButton(MODE_RANDOM_COLOR_ORGAN, "", "/randomcolororgan", "RANDOM COLOR ORGAN");
   pageModeButton(MODE_ROOFLINE, "cycler-btn", "/roofline", "ROOFLINE");
@@ -410,18 +404,6 @@ void sendCyclerPage() {
   }
   page.print("<script>function dim(){var n=+document.getElementById('ncS').value;"
              "for(var i=0;i<5;i++)document.getElementById('gl'+i).style.opacity=(i<n)?1:0.3;}dim();</script>");
-  page.print(BACK_BUTTON);
-  page.end();
-}
-
-void sendPixelChasePage() {
-  pageHead("Pixel Chase Mode - vTree-mini", "Pixel Chase Mode");
-  pageModeStatus(MODE_PIXEL_CHASE, "One lit pixel running along the strip", "/pixelchase", "pixelchase-btn", "PIXEL CHASE");
-  page.print("<label>Color:</label><input type='color' value='");
-  pageHex(cfg.chaseColor);
-  page.print("' onchange=\"set('color='+this.value.substring(1))\">");
-  pageSlider("Step time (ms)", "spd", "speed", 25, 150, cfg.chaseSpeed, nullptr);
-  pageHint("One pixel at a time runs the whole length of the strip. Lower = faster.");
   page.print(BACK_BUTTON);
   page.end();
 }
@@ -632,17 +614,6 @@ void handleCycler() {
   finishRequest("/cycler", sendCyclerPage);
 }
 
-void handlePixelChase() {
-  if (argSwitchRequested()) requestMode(MODE_PIXEL_CHASE);
-
-  long v;
-  uint8_t rgb[3];
-  if (argLong("speed", 25, 150, v)) { cfg.chaseSpeed = (uint8_t)v; settingsMarkDirty(); }
-  if (argHexColor("color", rgb)) { memcpy(cfg.chaseColor, rgb, 3); settingsMarkDirty(); }
-  if (argLongClamped("pixels", 1, MAX_PIXELS, v)) { cfg.chasePixels = (uint16_t)v; settingsMarkDirty(); }
-  finishRequest("/pixelchase", sendPixelChasePage);
-}
-
 void handleSingleColor() {
   if (argSwitchRequested()) requestMode(MODE_SINGLE_COLOR);
 
@@ -694,60 +665,6 @@ void handleRandomColorOrgan() {
 
 // ---------------------------------------------------------------- LED mapper API
 // Contract kept exactly as v1 (plain-text "OK" / 400 with a message).
-void sendIndexError(const char *what, long lo, long hi) {
-  char msg[64];
-  snprintf(msg, sizeof(msg), "Invalid %s. Must be %ld-%ld", what, lo, hi);
-  sendPlain(400, msg);
-}
-
-void handlePulse() {
-  if (!server.hasArg("index")) { strip->clear(); sendPlain(400, "Missing index parameter"); return; }
-  long index;
-  strip->clear();
-  if (!argLong("index", 0, (long)strip->numPixels() - 1, index)) {
-    sendIndexError("index", 0, (long)strip->numPixels() - 1);
-    return;
-  }
-  strip->setPixelColor((uint16_t)index, strip->Color(0, 255, 0));
-  stripShow();
-  sendPlain(200, "OK");
-}
-
-void handleStartMapping() {
-  if (!server.hasArg("count")) { sendPlain(400, "Missing count parameter"); return; }
-  long count;
-  if (!argLong("count", 1, (long)strip->numPixels(), count)) {
-    sendIndexError("count", 1, (long)strip->numPixels());
-    return;
-  }
-  mappingStart((int)count);
-  sendPlain(200, "OK");
-}
-
-void handleLightOn() {
-  if (!g_mappingMode) { sendPlain(400, "Not in mapping mode. Call /startmapping first"); return; }
-  if (!server.hasArg("index")) { sendPlain(400, "Missing index parameter"); return; }
-  long index;
-  if (!argLong("index", 0, (long)strip->numPixels() - 1, index)) {
-    sendIndexError("index", 0, (long)strip->numPixels() - 1);
-    return;
-  }
-  mappingLightOn((int)index);
-  sendPlain(200, "OK");
-}
-
-void handleNext() {
-  if (!g_mappingMode) { sendPlain(400, "Not in mapping mode"); return; }
-  mappingNext();
-  sendPlain(200, "OK");
-}
-
-void handleStopMapping() {
-  if (!g_mappingMode) { sendPlain(400, "Not in mapping mode"); return; }
-  mappingStop();
-  sendPlain(200, "OK");
-}
-
 // ---------------------------------------------------------------- diagnostics
 void handleStatus() {
   static char json[1800];
@@ -756,7 +673,7 @@ void handleStatus() {
     "{\"fw\":\"%s\",\"host\":\"%s\",\"uptime_s\":%llu,"
     "\"reset_reason\":\"%s\",\"boots_since_power_on\":%lu,\"abnormal_resets\":%lu,"
     "\"last_abnormal_reset\":\"%s\",\"consecutive_crashes\":%lu,\"safe_mode\":%s,"
-    "\"mode\":%u,\"saved_mode\":%u,\"switching\":%s,\"mapping\":%s,"
+    "\"mode\":%u,\"saved_mode\":%u,\"switching\":%s,"
     "\"heap_free\":%lu,\"heap_min_free\":%lu,\"heap_largest_block\":%lu,\"loop_stack_min_free\":%lu,"
     "\"wifi_connected\":%s,\"rssi\":%d,\"wifi_drops\":%lu,\"wifi_retries\":%lu,"
     "\"audio_running\":%s,\"audio_read_errors\":%lu,\"audio_restarts\":%lu,\"frames\":%lu,"
@@ -765,7 +682,7 @@ void handleStatus() {
     resetReasonName(g_resetReason), (unsigned long)rtcDiag.bootCount, (unsigned long)rtcDiag.abnormalResets,
     resetReasonName((esp_reset_reason_t)rtcDiag.lastAbnormalReason), (unsigned long)rtcDiag.consecutiveCrashes,
     g_safeMode ? "true" : "false",
-    (unsigned)currentMode, (unsigned)cfg.mode, modeSwitching ? "true" : "false", g_mappingMode ? "true" : "false",
+    (unsigned)currentMode, (unsigned)cfg.mode, modeSwitching ? "true" : "false",
     (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMinFreeHeap(), (unsigned long)ESP.getMaxAllocHeap(),
     (unsigned long)uxTaskGetStackHighWaterMark(NULL),
     g_netUp ? "true" : "false", g_netUp ? (int)WiFi.RSSI() : 0, (unsigned long)g_wifiDrops, (unsigned long)g_wifiRetries,
@@ -1100,7 +1017,6 @@ void setupWebServer() {
   server.on("/off", handleOff);
   server.on("/colororgan", handleColorOrgan);
   server.on("/cycler", handleCycler);
-  server.on("/pixelchase", handlePixelChase);
   server.on("/singlecolor", handleSingleColor);
   server.on("/randomcolororgan", handleRandomColorOrgan);
   server.on("/roofline", handleRoofline);
@@ -1108,11 +1024,6 @@ void setupWebServer() {
   server.on("/spectrum", handleSpectrum);
 
   // LED mapper API
-  server.on("/pulse", handlePulse);
-  server.on("/startmapping", handleStartMapping);
-  server.on("/lighton", handleLightOn);
-  server.on("/next", handleNext);
-  server.on("/stopmapping", handleStopMapping);
 
   server.on("/update", HTTP_GET, handleUpdatePage);
   server.on("/update", HTTP_POST, handleUpdateDone, handleUpdateUpload);

@@ -80,8 +80,8 @@ exists because breaking it caused (or would have caused) a real failure — see
   (`audioStart/audioStop/audioShutdown`, `g_audioEnabled`). Start/stop
   functions are idempotent — calling them twice is always safe.
 - **Every state has an exit that does not depend on the outside world.**
-  Mapping mode times out; an OTA that goes silent is abandoned; a failed mic
-  is retried. Ask "what if the other side never calls back?" for each new state.
+  An OTA that goes silent is abandoned; a failed mic is retried; a show scene
+  always has a next one. Ask "what if the other side never calls back?" for each new state.
 - Modes are entered only through `enterMode()` / `switchMode()` /
   `requestMode()`.
 
@@ -93,9 +93,7 @@ exists because breaking it caused (or would have caused) a real failure — see
 - Background `fetch()` calls carry `ajax=1` and get a plain `OK`.
 - Parse arguments with `argLong` / `argHexColor` / `argRGB` (strict, range
   checked). Never `server.arg(x).toInt()` — it turns garbage into 0.
-- The LED-mapper endpoints (`/pulse`, `/startmapping`, `/lighton`, `/next`,
-  `/stopmapping`, bare `/off`) are an external contract: plain-text `OK`,
-  400 with a message. Do not change their behaviour.
+- Bare `/off` is plain-text `OK` (older tooling used it); keep it.
 
 ## Settings
 
