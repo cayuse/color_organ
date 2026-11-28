@@ -6,10 +6,11 @@ Must run unattended for months. Correctness over cleverness.
 Read `docs/FIRMWARE_RULES.md` (the rules) and skim `docs/AUDIT.md` (why they exist).
 
 ## Commands
-- Test + build: `pwsh tools\build.ps1` (host tests in WSL with ASan/UBSan, then
+- Test + build: `pwsh tools\build.ps1` (host tests natively via `pip install ziglang`, UBSan; WSL g++ fallback; then
   `arduino-cli` compile; fails on warnings in our files or if the image will not
   fit the 1,310,720-byte OTA slot). Output: `build\v2\color_organ.ino.bin`.
-- Tests only: `wsl sh tests/run_host_tests.sh` (from this folder).
+- Tests only under WSL (adds ASan): `wsl sh tests/run_host_tests.sh`. Always redirect its output to a file and
+  use a timeout: gcc 12's ASan can loop printing "DEADLYSIGNAL" forever and has wedged WSL once.
 - `build\esp32.esp32.esp32c3\` holds the last v1 binary — keep it as the rollback image.
 
 ## Layout

@@ -66,6 +66,8 @@ const char COMMON_CSS[] =
   "button { background: #4CAF50; color: white; border: none; padding: 20px 40px; margin: 10px; font-size: 18px; cursor: pointer; border-radius: 5px; }"
   "button:hover { background: #45a049; }"
   "button:active { background: #3d8b40; }"
+  "button.small { padding: 8px 16px; font-size: 14px; }"
+  "button.cur { outline: 3px solid #fff; }"
   ".back-btn { background: #666; }"
   ".back-btn:hover { background: #555; }"
   ".off-btn { background: #f44336; }"
@@ -78,11 +80,29 @@ const char COMMON_CSS[] =
   ".singlecolor-btn:hover { background: #7B1FA2; }"
   ".status { margin: 20px; padding: 10px; background: #333; border-radius: 5px; }"
   ".warn { margin: 20px; padding: 10px; background: #b71c1c; border-radius: 5px; }"
+  ".hint { color: #aaa; font-size: 13px; margin: 4px 10px 14px 10px; }"
   ".diag { margin-top: 30px; font-size: 12px; color: #888; }"
   ".diag a { color: #aaa; }"
-  "input[type='range'] { width: 300px; margin: 10px; }"
+  "#st { position: fixed; top: 8px; right: 8px; padding: 4px 10px; border-radius: 4px; font-size: 13px; background: #333; color: #8f8; min-height: 16px; }"
+  "#st.err { background: #b71c1c; color: #fff; }"
+  "input[type='range'] { width: 300px; max-width: 90%; margin: 10px; }"
+  "input[type='number'] { font-size: 16px; padding: 6px; width: 90px; }"
+  "select { font-size: 16px; padding: 6px; }"
   "input[type='color'] { width: 100px; height: 50px; margin: 10px; border: none; border-radius: 5px; cursor: pointer; }"
-  "label { display: block; margin: 10px; }";
+  "label { display: block; margin: 10px; }"
+  "label.opt { display: inline-block; margin: 4px 12px; }";
+
+// Shared page script. Settings are saved in the background (no page change):
+//   set('name=value')  -> GET <this page>?ajax=1&name=value, result shown in #st
+const char COMMON_JS[] =
+  "<div id='st'></div><script>"
+  "function show(id,v){document.getElementById(id).textContent=v;}"
+  "function set(q,done){var s=document.getElementById('st');s.className='';s.textContent='saving...';"
+  "fetch(location.pathname+'?ajax=1&'+q).then(function(r){if(r.ok){s.textContent='saved';if(done)done();}"
+  "else{s.className='err';s.textContent='not saved (error '+r.status+')';}})"
+  ".catch(function(){s.className='err';s.textContent='device not reachable';});}"
+  "function rgbq(h){return 'r='+parseInt(h.substr(1,2),16)+'&g='+parseInt(h.substr(3,2),16)+'&b='+parseInt(h.substr(5,2),16);}"
+  "</script>";
 
 const char BACK_BUTTON[] =
   "<p><button class='back-btn' onclick=\"window.location.href='/'\">Back to Main</button></p></body></html>";
@@ -91,11 +111,13 @@ const char *const BAND_NAMES[dsp::NUM_BANDS] = { "Low (Bass)", "Med-Low", "Med-H
 
 void pageHead(const char *title, const char *heading) {
   page.begin();
-  page.print("<!DOCTYPE html><html><head><title>");
+  page.print("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width, initial-scale=1'><title>");
   page.print(title);
   page.print("</title><style>");
   page.print(COMMON_CSS);
-  page.print("</style></head><body><h1>");
+  page.print("</style></head><body>");
+  page.print(COMMON_JS);
+  page.print("<h1>");
   page.print(heading);
   page.print("</h1>");
 }
@@ -120,6 +142,31 @@ void pageModeStatus(Mode m, const char *activeText, const char *path, const char
     page.print(label);
     page.print(" Mode</button></p>");
   }
+}
+
+// <label>Text: <span id=ID>VALUE</span></label><input type=range ...> that
+// updates the span while dragging and saves `arg` on release.
+void pageSlider(const char *text, const char *id, const char *arg, int lo, int hi, int value,
+                const char *onInputExtra) {
+  page.printf("<label>%s: <span id='%s'>%d</span></label>", text, id, value);
+  page.printf("<input type='range' id='%sS' min='%d' max='%d' value='%d' ", id, lo, hi, value);
+  page.printf("oninput=\"show('%s',this.value);%s\" ", id, onInputExtra ? onInputExtra : "");
+  page.printf("onchange=\"set('%s='+this.value)\">", arg);
+}
+
+void pageRadio(const char *group, const char *value, bool checked, const char *label) {
+  page.printf("<label class='opt'><input type='radio' name='%s' value='%s' %s", group, value, checked ? "checked" : "");
+  page.printf(" onchange=\"set('%s=%s')\"> %s</label>", group, value, label);
+}
+
+void pageOption(const char *value, bool selected, const char *label) {
+  page.printf("<option value='%s'%s>%s</option>", value, selected ? " selected" : "", label);
+}
+
+void pageHint(const char *text) {
+  page.print("<div class='hint'>");
+  page.print(text);
+  page.print("</div>");
 }
 
 // ---------------------------------------------------------------- arg parsing
@@ -200,6 +247,12 @@ void finishRequest(const char *path, void (*sendPage)()) {
 }
 
 // ---------------------------------------------------------------- pages
+void pageModeButton(Mode m, const char *cssClass, const char *href, const char *label) {
+  bool cur = (effectiveMode() == m) && !g_mappingMode;
+  page.printf("<button class='%s%s' onclick=\"window.location.href='%s'\">%s%s</button><br>",
+              cssClass, cur ? " cur" : "", href, label, cur ? " (running)" : "");
+}
+
 void sendRootPage() {
   pageHead("vTree-mini Control", "vTree-mini Control");
   if (g_safeMode) {
@@ -210,41 +263,36 @@ void sendRootPage() {
   if (g_mappingMode) {
     page.print("<div class='status'>LED mapping in progress - modes are paused</div>");
   }
-  // NOTE: the labels are intentionally crossed relative to the values. That is
-  // how v1 shipped and what the installed strips were set up against.
-  page.print("<hr><h2>Color Order</h2><label>Pixel Color Order:</label>"
-             "<input type='radio' id='colorOrderGRB' name='colorOrder' value='grb' ");
-  if (cfg.colorOrder == COLOR_ORDER_GRB) page.print("checked");
-  page.print(" onchange='saveColorOrder(\"grb\")'><label for='colorOrderGRB'>RGB (Red-Green-Blue)</label><br>"
-             "<input type='radio' id='colorOrderRGB' name='colorOrder' value='rgb' ");
-  if (cfg.colorOrder == COLOR_ORDER_RGB) page.print("checked");
-  page.print(" onchange='saveColorOrder(\"rgb\")'><label for='colorOrderRGB'>GRB (Green-Red-Blue)</label><br>"
-             "<script>function saveColorOrder(order) { window.location.href='/?colorOrder=' + order; }</script>"
-             "<hr><h2>Global Brightness</h2>");
-  page.printf("<label>Brightness: <span id='globalBrightnessValue'>%u</span></label>", (unsigned)cfg.brightness);
-  page.printf("<input type='range' id='globalBrightnessSlider' min='0' max='255' value='%u' ", (unsigned)cfg.brightness);
-  page.print("oninput='updateGlobalBrightness(this.value)' onchange='saveGlobalBrightness(this.value)'>");
-  page.printf("<label>Total Pixels (1-%d):</label>", MAX_PIXELS);
-  page.printf("<input type='number' id='pixelCountInput' min='1' max='%d' value='%u' ", MAX_PIXELS, (unsigned)cfg.totalPixels);
-  page.print("onchange='savePixelCount(this.value)' inputmode='numeric' pattern='[0-9]*'>"
-             "<script>"
-             "function updateGlobalBrightness(val) { document.getElementById('globalBrightnessValue').textContent = val; }"
-             "function saveGlobalBrightness(val) { window.location.href='/?globalBrightness=' + val; }"
-             "function savePixelCount(val) {"
-             "  var num = parseInt(val, 10);");
-  page.printf("  if (isNaN(num)) num = %u;", (unsigned)cfg.totalPixels);
-  page.printf("  if (num < 1) num = 1;  if (num > %d) num = %d;", MAX_PIXELS, MAX_PIXELS);
-  page.print("  document.getElementById('pixelCountInput').value = num;"
-             "  window.location.href='/?pixels=' + num;"
-             "}"
-             "</script>"
-             "<hr><p>Select a mode:</p>"
-             "<button class='off-btn' onclick=\"window.location.href='/off?switch=1'\">OFF</button><br>"
-             "<button onclick=\"window.location.href='/colororgan'\">COLOR ORGAN</button><br>"
-             "<button class='cycler-btn' onclick=\"window.location.href='/cycler'\">CYCLER</button><br>"
-             "<button class='pixelchase-btn' onclick=\"window.location.href='/pixelchase'\">PIXEL CHASE</button><br>"
-             "<button class='singlecolor-btn' onclick=\"window.location.href='/singlecolor'\">SINGLE COLOR</button><br>"
-             "<button onclick=\"window.location.href='/randomcolororgan'\">RANDOM COLOR ORGAN</button>");
+
+  page.print("<p>Select a mode:</p>");
+  pageModeButton(MODE_OFF, "off-btn", "/off?switch=1", "OFF");
+  pageModeButton(MODE_COLOR_ORGAN, "", "/colororgan", "COLOR ORGAN");
+  pageModeButton(MODE_CYCLER, "cycler-btn", "/cycler", "CYCLER");
+  pageModeButton(MODE_PIXEL_CHASE, "pixelchase-btn", "/pixelchase", "PIXEL CHASE");
+  pageModeButton(MODE_SINGLE_COLOR, "singlecolor-btn", "/singlecolor", "SINGLE COLOR");
+  pageModeButton(MODE_RANDOM_COLOR_ORGAN, "", "/randomcolororgan", "RANDOM COLOR ORGAN");
+  pageHint("OFF switches immediately. The others open their settings page; press &quot;Switch&quot; there to start the mode.");
+
+  page.print("<hr><h2>Strip</h2>");
+  page.printf("<label>Number of pixels on the strip (1-%d):</label>", MAX_PIXELS);
+  page.printf("<input type='number' id='px' min='1' max='%d' value='%u' inputmode='numeric' onchange='savePixels(this)'>",
+              MAX_PIXELS, (unsigned)cfg.totalPixels);
+  pageHint("Set this to the real number of LEDs. Every mode spreads itself over this many pixels, so if it is "
+           "too high the patterns run off the end of the strip (and the audio modes slow down). "
+           "The strip flashes red for a second when it changes.");
+  page.print("<label>Colour order of the LEDs:</label>");
+  pageRadio("colorOrder", "grb", cfg.colorOrder == COLOR_ORDER_GRB, "GRB (most WS2812 strips)");
+  pageRadio("colorOrder", "rgb", cfg.colorOrder == COLOR_ORDER_RGB, "RGB (most WS2811 pixel strings)");
+  pageHint("If red and green are swapped on the strip, pick the other one.");
+
+  page.print("<hr><h2>Global Brightness</h2>");
+  pageSlider("Brightness", "gb", "globalBrightness", 0, 255, cfg.brightness, nullptr);
+  pageHint("Scales every mode. 255 = full power.");
+
+  page.printf("<script>function savePixels(el){var n=parseInt(el.value,10);if(isNaN(n))n=%u;"
+              "if(n<1)n=1;if(n>%d)n=%d;el.value=n;set('pixels='+n);}</script>",
+              (unsigned)cfg.totalPixels, MAX_PIXELS, MAX_PIXELS);
+
   page.printf("<div class='diag'>%s &middot; firmware %s &middot; up ", g_hostname, FW_VERSION);
   uint32_t upSec = (uint32_t)(esp_timer_get_time() / 1000000LL);
   page.printf("%lud %02luh %02lum", (unsigned long)(upSec / 86400UL),
@@ -255,153 +303,109 @@ void sendRootPage() {
   page.end();
 }
 
-void pageBandColorPickers(const char *path) {
+void pageBandColorPickers() {
   for (int b = 0; b < dsp::NUM_BANDS; ++b) {
-    page.printf("<label>%s:</label><input type='color' id='colorPicker%d' value='", BAND_NAMES[b], b);
+    page.printf("<label>%s:</label><input type='color' value='", BAND_NAMES[b]);
     pageHex(cfg.bandColor[b]);
-    page.printf("' onchange='updateBandColor(%d, this.value)'>", b);
+    page.printf("' onchange=\"set('band=%d&'+rgbq(this.value))\">", b);
   }
-  page.print("<script>"
-             "function updateBandColor(band, hex) {"
-             "  var r = parseInt(hex.substr(1, 2), 16);"
-             "  var g = parseInt(hex.substr(3, 2), 16);"
-             "  var b = parseInt(hex.substr(5, 2), 16);"
-             "  window.location.href='");
-  page.print(path);
-  page.print("?band=' + band + '&r=' + r + '&g=' + g + '&b=' + b;"
-             "}"
-             "</script>");
-}
-
-void pageRadio(const char *id, const char *group, const char *value, bool checked,
-               const char *saveFn, const char *label) {
-  page.printf("<input type='radio' id='%s' name='%s' value='%s' %s", id, group, value, checked ? "checked" : "");
-  page.printf(" onchange='%s(\"%s\")'>", saveFn, value);
-  page.printf("<label for='%s'>%s</label><br>", id, label);
 }
 
 void sendColorOrganPage() {
   pageHead("Color Organ Mode - vTree-mini", "Color Organ Mode");
   pageModeStatus(MODE_COLOR_ORGAN, "Audio-reactive visualization running", "/colororgan", nullptr, "COLOR ORGAN");
-  pageBandColorPickers("/colororgan");
-  page.print("<p><button onclick=\"window.location.href='/colororgan?reset=1'\">Reset to Default Colors</button></p>"
-             "<hr><h2>Configuration</h2>");
-  page.printf("<label>Pixels per Channel: <span id='pixelsPerChannelValue'>%u</span></label>", (unsigned)cfg.organPixelsPerChannel);
-  page.printf("<input type='range' id='pixelsPerChannelSlider' min='1' max='60' value='%u' ", (unsigned)cfg.organPixelsPerChannel);
-  page.print("oninput='updatePixelsPerChannel(this.value)' onchange='savePixelsPerChannel(this.value)'>");
-  page.printf("<label>Number of Repeats: <span id='repeatsValue'>%u</span></label>", (unsigned)cfg.organRepeats);
-  page.printf("<input type='range' id='repeatsSlider' min='1' max='10' value='%u' ", (unsigned)cfg.organRepeats);
-  page.print("oninput='updateRepeats(this.value)' onchange='saveRepeats(this.value)'>");
+
+  page.print("<h2>Band Colors</h2>");
+  pageBandColorPickers();
+  page.print("<p><button class='small' onclick=\"window.location.href='/colororgan?reset=1'\">Reset to Default Colors</button></p>");
+
+  page.print("<hr><h2>Layout</h2>");
+  pageSlider("Pixels per Channel", "ppc", "pixelsPerChannel", 1, ORGAN_MAX_PPC, cfg.organPixelsPerChannel, "upd()");
+  pageSlider("Number of Repeats", "rep", "repeats", 1, ORGAN_MAX_REPEATS, cfg.organRepeats, "upd()");
+  page.print("<div class='status' id='sum'></div>"
+             "<p><button class='small' onclick='fit()'>Fit pixels per channel to the strip</button></p>");
+  pageHint("The four bands are laid out from the first pixel, each &quot;Pixels per Channel&quot; wide, and the "
+           "whole group is repeated &quot;Repeats&quot; times.");
 
   page.print("<label>Color Mode:</label>");
-  pageRadio("colorMirrored", "colorMode", "mirrored", cfg.organColorMode == COLOR_MIRRORED, "saveColorMode", "Mirrored (a,b,c,d,d,c,b,a)");
-  pageRadio("colorContinuous", "colorMode", "continuous", cfg.organColorMode == COLOR_CONTINUOUS, "saveColorMode", "Continuous (a,b,c,d,a,b,c,d)");
-  page.print("<label>Visual Mode:</label>");
-  pageRadio("visualDimming", "visualMode", "dimming", cfg.organVisualMode == VISUAL_DIMMING, "saveVisualMode", "Dimming");
-  pageRadio("visualVU", "visualMode", "vu", cfg.organVisualMode == VISUAL_VU, "saveVisualMode", "VU Meter");
-  page.print("<label>Motion Mode:</label>");
-  pageRadio("motionForward", "motionMode", "forward", cfg.organMotionMode == MOTION_FORWARD, "saveMotionMode", "Forward");
-  pageRadio("motionMirrored", "motionMode", "mirrored", cfg.organMotionMode == MOTION_MIRRORED, "saveMotionMode", "Mirrored");
+  pageRadio("colorMode", "continuous", cfg.organColorMode == COLOR_CONTINUOUS, "Continuous (a,b,c,d,a,b,c,d)");
+  pageRadio("colorMode", "mirrored", cfg.organColorMode == COLOR_MIRRORED, "Mirrored (a,b,c,d,d,c,b,a)");
+  pageHint("Mirrored reverses every second repeat, so it needs at least 2 repeats to look any different.");
 
-  page.print("<script>"
-             "function updatePixelsPerChannel(val) { document.getElementById('pixelsPerChannelValue').textContent = val; }"
-             "function savePixelsPerChannel(val) { window.location.href='/colororgan?pixelsPerChannel=' + val; }"
-             "function updateRepeats(val) { document.getElementById('repeatsValue').textContent = val; }"
-             "function saveRepeats(val) { window.location.href='/colororgan?repeats=' + val; }"
-             "function saveColorMode(mode) { window.location.href='/colororgan?colorMode=' + mode; }"
-             "function saveVisualMode(mode) { window.location.href='/colororgan?visualMode=' + mode; }"
-             "function saveMotionMode(mode) { window.location.href='/colororgan?motionMode=' + mode; }"
-             "</script>");
+  page.print("<hr><h2>Response</h2><label>Visual Mode:</label>");
+  pageRadio("visualMode", "dimming", cfg.organVisualMode == VISUAL_DIMMING, "Dimming (whole band gets brighter)");
+  pageRadio("visualMode", "vu", cfg.organVisualMode == VISUAL_VU, "VU Meter (more pixels light up)");
+  page.print("<label>VU Meter fill direction:</label>");
+  pageRadio("motionMode", "forward", cfg.organMotionMode == MOTION_FORWARD, "From one end");
+  pageRadio("motionMode", "mirrored", cfg.organMotionMode == MOTION_MIRRORED, "From both ends");
+  pageHint("Fill direction only applies to VU Meter; Dimming ignores it.");
+
+  page.printf("<script>var T=%u;", (unsigned)cfg.totalPixels);
+  page.print("function upd(){var p=+document.getElementById('ppcS').value,r=+document.getElementById('repS').value,u=4*p*r;"
+             "var t='Pattern: 4 bands &times; '+p+' px &times; '+r+' repeat'+(r>1?'s':'')+' = '+u+' pixels. Strip: '+T+'. ';"
+             "if(u>T)t+='The last '+(u-T)+' pixels of the pattern do not fit and are cut off.';"
+             "else if(u<T)t+='The last '+(T-u)+' pixels of the strip stay dark.';"
+             "else t+='Fills the strip exactly.';"
+             "document.getElementById('sum').innerHTML=t;}"
+             "function fit(){var r=+document.getElementById('repS').value,p=Math.floor(T/(4*r));");
+  page.printf("if(p<1)p=1;if(p>%d)p=%d;", ORGAN_MAX_PPC, ORGAN_MAX_PPC);
+  page.print("document.getElementById('ppcS').value=p;show('ppc',p);upd();set('pixelsPerChannel='+p);}"
+             "upd();</script>");
   page.print(BACK_BUTTON);
   page.end();
-}
-
-void pageOption(const char *value, bool selected, const char *label) {
-  page.printf("<option value='%s'%s>%s</option>", value, selected ? " selected" : "", label);
 }
 
 void sendCyclerPage() {
   pageHead("Cycler Mode - vTree-mini", "Cycler Mode");
   pageModeStatus(MODE_CYCLER, "Color chasing effect running", "/cycler", "cycler-btn", "CYCLER");
 
-  page.print("<h3>Cycler Style</h3><select onchange=\"fetch('/cycler?ajax=1&style='+this.value)\">");
-  pageOption("0", cfg.cyclerStyle == 0, "Dreamy Pastel (original)");
+  page.print("<h3>Style</h3><select onchange=\"set('style='+this.value)\">");
+  pageOption("0", cfg.cyclerStyle == 0, "Dreamy Pastel");
   pageOption("1", cfg.cyclerStyle == 1, "Vibrant Rainbow");
-  pageOption("2", cfg.cyclerStyle == 2, "Theater Chase Rainbow");
-  pageOption("3", cfg.cyclerStyle == 3, "Rave Strobe Rainbow");
+  pageOption("2", cfg.cyclerStyle == 2, "Vibrant Rainbow, 2x speed");
+  pageOption("3", cfg.cyclerStyle == 3, "Vibrant Rainbow, 4x speed");
   pageOption("4", cfg.cyclerStyle == 4, "Custom Gradient");
   page.print("</select>");
 
-  page.printf("<label>Speed (ms): <span id='speedValue'>%u</span> (higher = slower)</label>", (unsigned)cfg.cyclerSpeed);
-  page.printf("<input type='range' id='speedSlider' min='25' max='150' value='%u' ", (unsigned)cfg.cyclerSpeed);
-  page.print("oninput='updateSpeed(this.value)' onchange='saveSpeed(this.value)'>");
+  pageSlider("Frame time (ms)", "spd", "speed", 25, 150, cfg.cyclerSpeed, nullptr);
+  pageHint("Time between animation steps. Lower = faster and smoother.");
 
-  page.printf("<label>Density / Stretch: <span id='dval'>%u</span></label>", (unsigned)cfg.cyclerDensity);
-  page.printf("<input type='range' id='densitySlider' min='10' max='200' value='%u' ", (unsigned)cfg.cyclerDensity);
-  page.print("oninput=\"document.getElementById('dval').textContent=this.value\" "
-             "onchange=\"fetch('/cycler?ajax=1&density='+this.value)\">");
+  page.printf("<label>Color cycles across the strip: <span id='den'>%u.%u</span></label>",
+              (unsigned)(cfg.cyclerDensity / 10), (unsigned)(cfg.cyclerDensity % 10));
+  page.printf("<input type='range' min='10' max='200' value='%u' ", (unsigned)cfg.cyclerDensity);
+  page.print("oninput=\"show('den',(this.value/10).toFixed(1))\" onchange=\"set('density='+this.value)\">");
+  pageHint("1 = the whole strip shows one pass through the colors; 20 = twenty short passes.");
 
-  page.print("<label>Direction:</label><button onclick=\"fetch('/cycler?ajax=1&dir=1')\"");
-  if (cfg.cyclerDirection == 1) page.print(" style='background:#4CAF50;'");
-  page.print(">Left &rarr; Right</button><button onclick=\"fetch('/cycler?ajax=1&dir=-1')\"");
-  if (cfg.cyclerDirection == -1) page.print(" style='background:#4CAF50;'");
-  page.print(">Right &rarr; Left</button>");
+  page.print("<label>Direction:</label>");
+  pageRadio("dir", "1", cfg.cyclerDirection == 1, "Forward");
+  pageRadio("dir", "-1", cfg.cyclerDirection == -1, "Reverse");
 
-  page.print("<h3>Custom Gradient Settings</h3>"
-             "<p><small>These settings only apply to 'Custom Gradient' style</small></p>");
-  page.printf("<label>Number of Colors: <span id='numColorsValue'>%u</span></label>", (unsigned)cfg.gradientNumColors);
-  page.printf("<input type='range' id='numColorsSlider' min='2' max='5' value='%u' ", (unsigned)cfg.gradientNumColors);
-  page.print("oninput=\"document.getElementById('numColorsValue').textContent=this.value\" "
-             "onchange=\"fetch('/cycler?ajax=1&gradient_colors='+this.value)\">"
-             "<label>Gradient Blend Mode:</label>"
-             "<select id='gradientBlendSelect' onchange='saveGradientBlend(this.value)'>");
-  pageOption("hsv", cfg.gradientBlendMode == GRADIENT_BLEND_HSV, "HSV (smooth hue wrap)");
-  pageOption("rgb", cfg.gradientBlendMode == GRADIENT_BLEND_RGB, "Direct RGB (crossfade only)");
-  page.print("</select><h4>Gradient Colors</h4>");
+  page.print("<hr><h3>Custom Gradient</h3>");
+  pageHint("Only used by the &quot;Custom Gradient&quot; style.");
+  pageSlider("Number of colors used", "nc", "gradient_colors", 2, CYCLER_MAX_GRADIENT_COLORS, cfg.gradientNumColors, "dim()");
+  page.print("<label>Blend:</label><select onchange=\"set('gradient_blend='+this.value)\">");
+  pageOption("hsv", cfg.gradientBlendMode == GRADIENT_BLEND_HSV, "Through the color wheel (HSV)");
+  pageOption("rgb", cfg.gradientBlendMode == GRADIENT_BLEND_RGB, "Straight crossfade (RGB)");
+  page.print("</select><br>");
   for (int i = 0; i < CYCLER_MAX_GRADIENT_COLORS; ++i) {
-    page.printf("<label>Color %d: <input type='color' id='colorPicker%d' value='", i + 1, i);
+    page.printf("<label class='opt' id='gl%d'>Color %d <input type='color' value='", i, i + 1);
     pageHex(cfg.gradientColors[i]);
-    page.printf("' onchange=\"saveGradientColor(%d, this.value)\"></label><br>", i);
+    page.printf("' onchange=\"set('gradient_color_%d='+this.value.substring(1))\"></label>", i);
   }
-  page.print("<script>"
-             "function updateSpeed(val) { document.getElementById('speedValue').textContent = val; }"
-             "function saveSpeed(val) { window.location.href='/cycler?speed=' + val; }"
-             "function saveGradientColor(index, hexColor) { fetch('/cycler?ajax=1&gradient_color_' + index + '=' + hexColor.substring(1)); }"
-             "function saveGradientBlend(mode) { fetch('/cycler?ajax=1&gradient_blend=' + mode); }"
-             "</script>");
+  page.print("<script>function dim(){var n=+document.getElementById('ncS').value;"
+             "for(var i=0;i<5;i++)document.getElementById('gl'+i).style.opacity=(i<n)?1:0.3;}dim();</script>");
   page.print(BACK_BUTTON);
   page.end();
 }
 
 void sendPixelChasePage() {
-  // This page has always had its own (light) theme.
-  page.begin();
-  page.print("<!DOCTYPE html><html><head><title>Pixel Chase Mode</title><style>"
-             "body { font-family: Arial, sans-serif; margin: 20px; background: #f0f0f0; }"
-             ".status { background: #4CAF50; color: white; padding: 10px; border-radius: 5px; margin: 10px 0; }"
-             ".pixelchase-btn { background: #9C27B0; color: white; border: none; padding: 10px 20px; font-size: 16px; cursor: pointer; border-radius: 5px; }"
-             ".pixelchase-btn:hover { background: #7B1FA2; }"
-             ".back-btn { background: #757575; color: white; border: none; padding: 10px 20px; font-size: 16px; cursor: pointer; border-radius: 5px; margin-top: 20px; }"
-             ".back-btn:hover { background: #616161; }"
-             "label { display: block; margin: 15px 0 5px 0; font-weight: bold; }"
-             "input[type='range'] { width: 300px; margin: 5px 0; }"
-             "input[type='color'] { width: 100px; height: 50px; margin: 10px; border: none; border-radius: 5px; cursor: pointer; }"
-             "</style></head><body><h1>Pixel Chase Mode</h1>");
-  pageModeStatus(MODE_PIXEL_CHASE, "Cycling through LEDs", "/pixelchase", "pixelchase-btn", "PIXEL CHASE");
-
-  page.print("<label>Color: <input type='color' id='colorPicker' value='");
+  pageHead("Pixel Chase Mode - vTree-mini", "Pixel Chase Mode");
+  pageModeStatus(MODE_PIXEL_CHASE, "One lit pixel running along the strip", "/pixelchase", "pixelchase-btn", "PIXEL CHASE");
+  page.print("<label>Color:</label><input type='color' value='");
   pageHex(cfg.chaseColor);
-  page.print("' onchange='updateColor(this.value)'><span id='colorValue'>");
-  pageHex(cfg.chaseColor);
-  page.print("</span></label>");
-  page.printf("<label>Speed (ms): <span id='speedValue'>%u</span> (25-150ms)</label>", (unsigned)cfg.chaseSpeed);
-  page.printf("<input type='range' id='speedSlider' min='25' max='150' value='%u' ", (unsigned)cfg.chaseSpeed);
-  page.print("oninput='updateSpeed(this.value)' onchange='saveSpeed(this.value)'>"
-             "<script>"
-             "function updateColor(hex) { document.getElementById('colorValue').textContent = hex; window.location.href='/pixelchase?color=' + hex.substring(1); }"
-             "function updateSpeed(val) { document.getElementById('speedValue').textContent = val; }"
-             "function saveSpeed(val) { window.location.href='/pixelchase?speed=' + val; }"
-             "</script>");
+  page.print("' onchange=\"set('color='+this.value.substring(1))\">");
+  pageSlider("Step time (ms)", "spd", "speed", 25, 150, cfg.chaseSpeed, nullptr);
+  pageHint("One pixel at a time runs the whole length of the strip. Lower = faster.");
   page.print(BACK_BUTTON);
   page.end();
 }
@@ -409,17 +413,10 @@ void sendPixelChasePage() {
 void sendSingleColorPage() {
   pageHead("Single Color Mode - vTree-mini", "Single Color Mode");
   pageModeStatus(MODE_SINGLE_COLOR, "Solid color display", "/singlecolor", "singlecolor-btn", "SINGLE COLOR");
-  page.print("<label>Color:</label><input type='color' id='colorPicker' value='");
+  page.print("<label>Color:</label><input type='color' value='");
   pageHex(cfg.singleColor);
-  page.print("' onchange='updateColor(this.value)'>"
-             "<script>"
-             "function updateColor(hex) {"
-             "  var r = parseInt(hex.substr(1, 2), 16);"
-             "  var g = parseInt(hex.substr(3, 2), 16);"
-             "  var b = parseInt(hex.substr(5, 2), 16);"
-             "  window.location.href='/singlecolor?r=' + r + '&g=' + g + '&b=' + b;"
-             "}"
-             "</script>");
+  page.print("' onchange=\"set(rgbq(this.value))\">");
+  pageHint("The whole strip, scaled by the global brightness on the main page.");
   page.print(BACK_BUTTON);
   page.end();
 }
@@ -428,9 +425,11 @@ void sendRandomColorOrganPage() {
   pageHead("Random Color Organ Mode - vTree-mini", "Random Color Organ Mode");
   pageModeStatus(MODE_RANDOM_COLOR_ORGAN, "Audio-reactive visualization with random pixel distribution",
                  "/randomcolororgan", nullptr, "RANDOM COLOR ORGAN");
-  pageBandColorPickers("/randomcolororgan");
-  page.printf("<p><small>Uses all %u pixels. Pixels are randomly distributed among the 4 bands and reshuffled every 10 seconds.</small></p>",
-              (unsigned)cfg.totalPixels);
+  page.print("<h2>Band Colors</h2>");
+  pageBandColorPickers();
+  pageHint("Shared with Color Organ mode.");
+  page.printf("<p><small>Every one of the %u pixels is assigned to one of the 4 bands at random, "
+              "and the assignment is reshuffled every 10 seconds.</small></p>", (unsigned)cfg.totalPixels);
   page.print(BACK_BUTTON);
   page.end();
 }
@@ -499,8 +498,8 @@ void handleColorOrgan() {
   handleBandColorArgs();
 
   long v;
-  if (argLong("pixelsPerChannel", 1, 60, v)) { cfg.organPixelsPerChannel = (uint8_t)v; settingsMarkDirty(); }
-  if (argLong("repeats", 1, 10, v)) { cfg.organRepeats = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("pixelsPerChannel", 1, ORGAN_MAX_PPC, v)) { cfg.organPixelsPerChannel = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("repeats", 1, ORGAN_MAX_REPEATS, v)) { cfg.organRepeats = (uint8_t)v; settingsMarkDirty(); }
   if (server.hasArg("colorMode")) {
     String m = server.arg("colorMode");
     if (m == "mirrored") { cfg.organColorMode = COLOR_MIRRORED; settingsMarkDirty(); }

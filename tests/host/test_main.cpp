@@ -229,89 +229,147 @@ TEST(cycler_continuity_at_wrap) {
 }
 
 // ============================================================================ layout
-struct FakeStrip {
+// Renders into a per-pixel record of which band colour landed where.
+struct Frame {
   int n;
   int outOfRange = 0;
-  int writes = 0;
-  std::vector<uint8_t> lit;
-  explicit FakeStrip(int count) : n(count), lit(count, 0) {}
-  void set(int i, uint8_t r, uint8_t g, uint8_t b) {
-    ++writes;
-    if (i < 0 || i >= n) { ++outOfRange; return; }
-    lit[i] = (r | g | b) ? 1 : 0;
-  }
+  std::vector<int> band;      // -1 = untouched, else band index
+  std::vector<int> writes;
+  explicit Frame(int count) : n(count), band(count, -1), writes(count, 0) {}
 };
+static const uint8_t TEST_COLORS[4][3] = {{10, 0, 0}, {20, 0, 0}, {30, 0, 0}, {40, 0, 0}};   // red = 10*(band+1)
 
-TEST(layout_exhaustive_bounds) {
-  // Every pixel count x repeats x channel width x 8 mode combinations.
-  // 2.4 million layouts; a single index outside [0, total) fails the test.
-  static uint16_t scratch[MAX_PIXELS];
-  const float levels[3][4] = {{0, 0, 0, 0}, {1, 1, 1, 1}, {0.07f, 0.5f, 0.93f, NAN}};
-  static const uint8_t colors[4][3] = {{255, 0, 0}, {96, 255, 64}, {0, 0, 255}, {136, 25, 245}};
-  long bad = 0;
+static Frame renderFrame(int total, int ppc, int repeats, bool colorMirrored, bool motionMirrored, bool vu,
+                         const float lv[4]) {
+  Frame f(total > MAX_PIXELS ? MAX_PIXELS : (total < 0 ? 0 : total));
+  OrganLayout L{(uint16_t)total, (uint8_t)ppc, (uint8_t)repeats, colorMirrored, motionMirrored, vu, 255, TEST_COLORS};
+  renderColorOrgan(L, lv, [&](int i, uint8_t r, uint8_t, uint8_t) {
+    if (i < 0 || i >= f.n) { ++f.outOfRange; return; }
+    f.writes[i]++;
+    f.band[i] = r / 10 - 1;
+  });
+  return f;
+}
+
+TEST(layout_exhaustive_bounds_and_no_double_writes) {
+  // Every pixel count x repeats x channel width x 8 mode combinations: no index
+  // outside [0, total), and no pixel claimed by two bands.
+  const float levels[3][4] = {{1, 1, 1, 1}, {0.07f, 0.5f, 0.93f, NAN}, {0.3f, 1e9f, -4.0f, 0.999f}};
+  long bad = 0, doubles = 0;
   for (int total = 1; total <= MAX_PIXELS; ++total) {
-    FakeStrip fs(total);
-    for (int repeats = 1; repeats <= 10; ++repeats) {
-      for (int ppc = 1; ppc <= 60; ppc += (total % 5 == 0 ? 1 : 7)) {
+    for (int repeats = 1; repeats <= ORGAN_MAX_REPEATS; ++repeats) {
+      for (int ppc = 1; ppc <= ORGAN_MAX_PPC; ppc += (total % 25 == 0 ? 1 : 11)) {
         for (int modes = 0; modes < 8; ++modes) {
-          OrganLayout L{(uint16_t)total, (uint8_t)ppc, (uint8_t)repeats,
-                        (modes & 1) != 0, (modes & 2) != 0, (modes & 4) != 0, 255, colors};
-          renderColorOrgan(L, levels[(total + ppc + modes) % 3], scratch,
-                           [&](int i, uint8_t r, uint8_t g, uint8_t b) { fs.set(i, r, g, b); });
+          Frame f = renderFrame(total, ppc, repeats, modes & 1, modes & 2, modes & 4, levels[(total + ppc + modes) % 3]);
+          bad += f.outOfRange;
+          for (int w : f.writes) doubles += (w > 1);
         }
       }
     }
-    bad += fs.outOfRange;
   }
   CHECK(bad == 0);
+  CHECK(doubles == 0);
 }
 
 TEST(layout_hostile_config_is_clamped) {
-  static uint16_t scratch[MAX_PIXELS];
-  static const uint8_t colors[4][3] = {{255, 0, 0}, {96, 255, 64}, {0, 0, 255}, {136, 25, 245}};
   const float lv[4] = {1e30f, -1e30f, NAN, INFINITY};
   for (int total : {0, 1, 3, 500, 501, 65535}) {
     for (int repeats : {0, 1, 10, 11, 255}) {
-      for (int ppc : {0, 1, 60, 61, 255}) {
-        FakeStrip fs(total > MAX_PIXELS ? MAX_PIXELS : total);
-        OrganLayout L{(uint16_t)total, (uint8_t)ppc, (uint8_t)repeats, true, true, true, 255, colors};
-        renderColorOrgan(L, lv, scratch, [&](int i, uint8_t r, uint8_t g, uint8_t b) { fs.set(i, r, g, b); });
-        CHECK(fs.outOfRange == 0);
-        L.visualVU = false;
-        L.colorMirrored = false;
-        renderColorOrgan(L, lv, scratch, [&](int i, uint8_t r, uint8_t g, uint8_t b) { fs.set(i, r, g, b); });
-        CHECK(fs.outOfRange == 0);
+      for (int ppc : {0, 1, 125, 126, 255}) {
+        for (int modes = 0; modes < 8; ++modes) {
+          Frame f = renderFrame(total, ppc, repeats, modes & 1, modes & 2, modes & 4, lv);
+          CHECK(f.outOfRange == 0);
+        }
       }
     }
   }
 }
 
-TEST(layout_default_config_matches_documented_pattern) {
-  // 120 px, 15/channel, 2 repeats, mirrored colours:
-  //   a(0-14) b(15-29) c(30-44) d(45-59) d(60-74) c(75-89) b(90-104) a(105-119)
-  static uint16_t scratch[MAX_PIXELS];
-  static const uint8_t colors[4][3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}, {255, 255, 255}};
-  OrganLayout L{120, 15, 2, true, true, false, 255, colors};
-  const int expectStart[4][2] = {{0, 105}, {15, 90}, {30, 75}, {45, 60}};
-  for (int b = 0; b < 4; ++b) {
-    int count = organBandPixels(L, b, 15, scratch);
-    CHECK(count == 30);
-    for (int i = 0; i < 15; ++i) {
-      CHECK(scratch[i] == expectStart[b][0] + i);
-      CHECK(scratch[15 + i] == expectStart[b][1] + i);
+TEST(layout_pixels_per_channel_is_honoured_exactly) {
+  // The reported bug: 500 configured pixels, 10 per channel, 1 repeat must give
+  // four 10-pixel blocks at the start of the strip - not four 125-pixel blocks.
+  const float full[4] = {1, 1, 1, 1};
+  Frame f = renderFrame(500, 10, 1, false, false, false, full);
+  for (int i = 0; i < 500; ++i) CHECK(f.band[i] == (i < 40 ? i / 10 : -1));
+  // and for every width: block k of the pattern is band k%4, everything after is dark
+  for (int ppc = 1; ppc <= ORGAN_MAX_PPC; ++ppc) {
+    for (int repeats = 1; repeats <= ORGAN_MAX_REPEATS; ++repeats) {
+      Frame g = renderFrame(500, ppc, repeats, false, false, false, full);
+      int used = organPatternLength(ppc, repeats);
+      for (int i = 0; i < 500; ++i) CHECK(g.band[i] == (i < used ? (i / ppc) % 4 : -1));
     }
   }
-  // full level in dimming mode lights every pixel exactly once
-  std::vector<int> hits(120, 0);
+}
+
+TEST(layout_pattern_is_cut_off_at_the_end_of_the_strip) {
   const float full[4] = {1, 1, 1, 1};
-  renderColorOrgan(L, full, scratch, [&](int i, uint8_t, uint8_t, uint8_t) { hits[i]++; });
-  for (int i = 0; i < 120; ++i) CHECK(hits[i] == 1);
-  // zero level in VU mode lights nothing
-  L.visualVU = true;
+  Frame f = renderFrame(50, 15, 1, false, false, false, full);      // wants 60, strip has 50
+  for (int i = 0; i < 50; ++i) CHECK(f.band[i] == i / 15);          // band 3 gets only 5 pixels
+}
+
+TEST(layout_mirrored_colours) {
+  const float full[4] = {1, 1, 1, 1};
+  // default: 120 px, 15/channel, 2 repeats -> a b c d d c b a
+  Frame f = renderFrame(120, 15, 2, true, true, false, full);
+  const int expect[8] = {0, 1, 2, 3, 3, 2, 1, 0};
+  for (int i = 0; i < 120; ++i) CHECK(f.band[i] == expect[i / 15]);
+  // one repeat: nothing to mirror, plain a b c d
+  Frame one = renderFrame(40, 10, 1, true, false, false, full);
+  for (int i = 0; i < 40; ++i) CHECK(one.band[i] == i / 10);
+  // any even repeat count is symmetric about the middle of the pattern
+  for (int repeats = 2; repeats <= 10; repeats += 2) {
+    int used = organPatternLength(5, repeats);
+    Frame m = renderFrame(used, 5, repeats, true, false, false, full);
+    for (int i = 0; i < used; ++i) CHECK(m.band[i] == m.band[used - 1 - i]);
+  }
+}
+
+TEST(layout_vu_meter_lights_exactly_level_times_width) {
+  for (int ppc : {1, 2, 7, 10, 15, 125}) {
+    for (int step = 0; step <= 20; ++step) {
+      float lvl = (float)step / 20.0f;
+      const float lv[4] = {lvl, lvl, lvl, lvl};
+      int want = (int)(lvl * (float)ppc);
+      for (int motion = 0; motion < 2; ++motion) {
+        Frame f = renderFrame(4 * ppc, ppc, 1, false, motion, true, lv);
+        for (int b = 0; b < 4; ++b) {
+          int lit = 0;
+          for (int i = b * ppc; i < (b + 1) * ppc; ++i) lit += (f.band[i] == b);
+          CHECK(lit == want);                       // (v1's mirrored fill was full at 50%)
+        }
+        if (!motion) {                              // forward: a solid bar from the block's low end
+          for (int i = 0; i < ppc; ++i) CHECK((f.band[i] == 0) == (i < want));
+        } else {                                    // both ends: symmetric within a pixel
+          int low = 0, high = 0;
+          for (int i = 0; i < ppc && f.band[i] == 0; ++i) ++low;
+          for (int i = ppc - 1; i >= 0 && f.band[i] == 0; --i) ++high;
+          if (want < ppc) { CHECK(low + high == want); CHECK(low - high == 0 || low - high == 1); }
+        }
+      }
+    }
+  }
+}
+
+TEST(layout_vu_in_mirrored_layout_is_a_mirror_image) {
+  const float lv[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+  for (int motion = 0; motion < 2; ++motion) {
+    Frame f = renderFrame(80, 10, 2, true, motion, true, lv);
+    if (!motion) { for (int i = 0; i < 80; ++i) CHECK(f.band[i] == f.band[79 - i]); }
+    else {
+      // both-ends fill puts the odd pixel at the low end, so compare lit counts per block
+      for (int blk = 0; blk < 4; ++blk) {
+        int a = 0, b = 0;
+        for (int i = 0; i < 10; ++i) { a += (f.band[blk * 10 + i] >= 0); b += (f.band[(7 - blk) * 10 + i] >= 0); }
+        CHECK(a == b);
+      }
+    }
+  }
+}
+
+TEST(layout_zero_level) {
   const float zero[4] = {0, 0, 0, 0};
-  int writes = 0;
-  renderColorOrgan(L, zero, scratch, [&](int, uint8_t, uint8_t, uint8_t) { writes++; });
-  CHECK(writes == 0);
+  Frame vu = renderFrame(120, 15, 2, true, true, true, zero);
+  for (int i = 0; i < 120; ++i) CHECK(vu.band[i] == -1);            // VU: nothing lit
 }
 
 // ============================================================================ settings
@@ -373,7 +431,7 @@ TEST(settings_v1_image_is_read_correctly) {
 
 static bool settingsInRange(const Settings &s) {
   return s.mode < MODE_COUNT && s.colorOrder <= 1 && s.totalPixels >= 1 && s.totalPixels <= MAX_PIXELS &&
-         s.organPixelsPerChannel >= 1 && s.organPixelsPerChannel <= 60 && s.organRepeats >= 1 && s.organRepeats <= 10 &&
+         s.organPixelsPerChannel >= 1 && s.organPixelsPerChannel <= ORGAN_MAX_PPC && s.organRepeats >= 1 && s.organRepeats <= ORGAN_MAX_REPEATS &&
          s.organColorMode <= 1 && s.organVisualMode <= 1 && s.organMotionMode <= 1 &&
          s.cyclerSpeed >= 25 && s.cyclerSpeed <= 150 && s.cyclerPixels >= 1 && s.cyclerPixels <= MAX_PIXELS &&
          s.cyclerStyle <= 4 && s.cyclerDensity >= 10 && s.cyclerDensity <= 200 &&

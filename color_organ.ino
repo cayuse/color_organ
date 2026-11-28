@@ -442,12 +442,9 @@ void applyStripChange() {
 // ============================================================================
 void mappingSetLed(bool on) {
   if (g_mappingIndex < 0) return;
-  uint32_t c = 0;
-  if (on) {
-    // Kept from v1: which channel is "green" depends on the colour order.
-    c = (cfg.colorOrder == COLOR_ORDER_RGB) ? strip->Color(0, 255, 0) : strip->Color(255, 0, 0);
-  }
-  strip->setPixelColor((uint16_t)g_mappingIndex, c);   // bounds-checked by the library
+  // Bright green, the colour the mapper's camera looks for. (v1 swapped red and
+  // green here to compensate for strips left on the wrong colour-order setting.)
+  strip->setPixelColor((uint16_t)g_mappingIndex, on ? strip->Color(0, 255, 0) : 0);   // bounds-checked by the library
   stripShow();
 }
 
@@ -535,7 +532,7 @@ void drawColorOrgan(const float scaled[dsp::NUM_BANDS]) {
   L.brightness = cfg.brightness;
   L.bandColor = cfg.bandColor;
   strip->clear();   // buffer only; nothing reaches the LEDs until show()
-  renderColorOrgan(L, scaled, g_scratch, [](int i, uint8_t r, uint8_t g, uint8_t b) {
+  renderColorOrgan(L, scaled, [](int i, uint8_t r, uint8_t g, uint8_t b) {
     strip->setPixelColor((uint16_t)i, r, g, b);
   });
   stripShow();
@@ -607,7 +604,8 @@ void drawPixelChase() {
   if (n < 1) return;
   if (g_chaseIndex >= n) g_chaseIndex = 0;
   strip->clear();
-  strip->setPixelColor(g_chaseIndex, cfg.chaseColor[0], cfg.chaseColor[1], cfg.chaseColor[2]);
+  strip->setPixelColor(g_chaseIndex, scale8(cfg.chaseColor[0], cfg.brightness), scale8(cfg.chaseColor[1], cfg.brightness),
+                       scale8(cfg.chaseColor[2], cfg.brightness));
   g_chaseIndex = (uint16_t)((g_chaseIndex + 1) % n);
   stripShow();
 }

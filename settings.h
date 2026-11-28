@@ -14,6 +14,7 @@
 #include "config.h"
 #include "cycler.h"
 #include "dsp.h"
+#include "layout.h"
 
 #define SETTINGS_MAGIC        0xABCEu
 #define SETTINGS_IMAGE_SIZE   64      // bytes of the EEPROM image this file owns
@@ -47,7 +48,7 @@ struct Settings {
   uint16_t totalPixels;          // 1..MAX_PIXELS
   uint8_t  bandColor[dsp::NUM_BANDS][3];
 
-  uint8_t  organPixelsPerChannel;  // 1..60
+  uint8_t  organPixelsPerChannel;  // 1..ORGAN_MAX_PPC
   uint8_t  organRepeats;           // 1..10
   uint8_t  organColorMode;         // COLOR_*
   uint8_t  organVisualMode;        // VISUAL_*
@@ -116,8 +117,8 @@ static inline void settingsSanitize(Settings &s) {
   if (s.mode >= MODE_COUNT) s.mode = d.mode;
   if (s.colorOrder > COLOR_ORDER_RGB) s.colorOrder = d.colorOrder;
   if (s.totalPixels < 1 || s.totalPixels > MAX_PIXELS) s.totalPixels = d.totalPixels;
-  if (s.organPixelsPerChannel < 1 || s.organPixelsPerChannel > 60) s.organPixelsPerChannel = d.organPixelsPerChannel;
-  if (s.organRepeats < 1 || s.organRepeats > 10) s.organRepeats = d.organRepeats;
+  if (s.organPixelsPerChannel < 1 || s.organPixelsPerChannel > ORGAN_MAX_PPC) s.organPixelsPerChannel = d.organPixelsPerChannel;
+  if (s.organRepeats < 1 || s.organRepeats > ORGAN_MAX_REPEATS) s.organRepeats = d.organRepeats;
   if (s.organColorMode > COLOR_CONTINUOUS) s.organColorMode = d.organColorMode;
   if (s.organVisualMode > VISUAL_VU) s.organVisualMode = d.organVisualMode;
   if (s.organMotionMode > MOTION_MIRRORED) s.organMotionMode = d.organMotionMode;

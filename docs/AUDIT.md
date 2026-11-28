@@ -172,12 +172,32 @@ devices** (the first unit went from `vmini3964` to `vmini1284`).
 - m7 Double-precision FFT plus 256 `cosf()` calls per frame on a chip with no FPU; now single precision with precomputed tables.
 - m8 Settings were committed to flash inside the HTTP handler on every change (twice per mode switch); now coalesced 1.5 s after the last change.
 
+## Pass 2 — web UI and configuration logic (2026-11-28)
+
+Reported: changing a setting dropped the browser onto a bare "OK" page, and
+"Pixels per Channel" did nothing — a ~50-light string showed only the bass band.
+
+| # | Finding | Fix |
+|---|---|---|
+| U1 | **"Pixels per Channel" was silently overridden.** Whenever repeats x 4 x pixels-per-channel did not exactly equal the configured strip length, v1 replaced it with `total / (4 x repeats)`. With the strip set to 500 that is 125 pixels per band, so a 50-light string sat entirely inside the bass band, and the slider (max 60) could never reach a value that took effect. | The pattern is exactly what the sliders say: laid out from pixel 0, cut off at the end of the strip, rest dark. Slider range is 1-125. The page shows "Pattern: 4 bands x P px x R = N pixels. Strip: T" live, and a "Fit to the strip" button does the arithmetic on request. |
+| U2 | **"Mirrored" colours were anchored to the far end of the strip** (first half of the repeats at the start, second half measured back from the last pixel), which only looked right when the pattern filled the strip exactly, and did nothing with 1 repeat. | Every second repeat is reversed, contiguously (a b c d \| d c b a). The default 2-repeat look is unchanged. The page says it needs 2+ repeats. |
+| U3 | **VU "Mirrored" motion was full at 50 % level** (it lit `level x width` pixels from each end). | The two ends together light `level x width` pixels. |
+| U4 | VU "Forward" ran the same direction in reversed blocks, so a mirrored layout was not a mirror image. | Reversed blocks fill from their other end. |
+| U5 | "Motion Mode" does nothing in Dimming mode, with no indication. | Relabelled "VU Meter fill direction" with a note. |
+| U6 | Saving a setting navigated away (to "OK" in v1, a full reload in v2.0). | Every setting saves in the background; a small "saved" / "not saved" / "device not reachable" indicator sits in the corner. Only mode switches and "reset colours" reload the page. |
+| U7 | **The colour-order labels were crossed** ("RGB" sent `grb`). | Labels now match what they select, with a hint about which strips use which. The stored setting is untouched, so nothing changes on the strip. |
+| U8 | The mapper LED was red in GRB order and green in RGB order (a workaround for U7). | Always green. |
+| U9 | Pixel Chase ignored global brightness. | Scaled like every other mode. |
+| U10 | Cycler styles "Theater Chase Rainbow" and "Rave Strobe Rainbow" are neither: they are the rainbow at 2x and 4x speed. | Renamed to what they do. |
+| U11 | "Density / Stretch: 80" meant 8.0 colour cycles across the strip. | Shown as "Color cycles across the strip: 8.0". |
+| U12 | Cycler direction buttons did not show the new state until a reload; gradient colours beyond "number of colors" looked active. | Radios; unused gradient colours are dimmed. |
+| U13 | Pixel Chase had its own light theme; no page had a mobile viewport. | One theme; pages scale on phones. |
+| U14 | The main page did not show which mode was running, and nothing explained that the pixel count drives every mode. | Running mode is marked; the pixel count has its own "Strip" section with an explanation. |
+
+Layout behaviour is pinned by host tests (`layout_*` in `tests/host/test_main.cpp`).
+
 ## Left as it was — needs your decision
 
-- **Colour-order labels are crossed.** The radio that sends `grb` is labelled
-  "RGB" and vice versa, and the mapper LED colour is swapped to match. Kept
-  byte-for-byte because your strips are set up against it. Say the word and
-  I'll straighten it out.
 - **No software current limit.** At brightness 255, 120 pixels can ask for ~7 A.
   The v1 comments mention a `MAX_BRIGHT` cap that never existed. If `/status`
   shows `BROWNOUT` resets, the fix is a power budget in firmware and/or a

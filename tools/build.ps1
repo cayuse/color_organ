@@ -2,6 +2,9 @@
 #     pwsh tools\build.ps1            # host tests, then compile
 #     pwsh tools\build.ps1 -SkipTests # compile only
 #
+# Host tests need one of:  pip install ziglang   (preferred, runs natively)
+#                          g++ inside WSL         (fallback)
+#
 # Output: build\v2\color_organ.ino.bin  (upload this one at http://<device>/update)
 # The script fails if the image would not fit the OTA partition already on the
 # device (the partition table cannot be changed over the air).
@@ -14,12 +17,23 @@ $otaPartitionBytes = 1310720             # app0/app1 size in the "default" schem
 $minHeadroomBytes = 32768
 
 if (-not $SkipTests) {
-    Write-Host '== host tests (WSL, g++ with ASan/UBSan) ==' -ForegroundColor Cyan
-    # C:\a\b -> /mnt/c/a/b
-    $wslRoot = '/mnt/' + $root.Substring(0, 1).ToLower() + ($root.Substring(2) -replace '\\', '/')
-    # Output goes through a file: the sanitized test binary hangs when its
-    # stdout is a Windows pipe.
-    wsl -e sh -c "cd '$wslRoot' && sh tests/run_host_tests.sh > /tmp/color_organ_tests.log 2>&1; rc=`$?; cat /tmp/color_organ_tests.log; exit `$rc"
+    # Preferred: zig's bundled clang - runs natively with UBSan.
+    # Fallback: g++ in WSL (adds AddressSanitizer, but depends on WSL being healthy).
+    python -c "import ziglang" 2>$null
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host '== host tests (zig c++, UBSan) ==' -ForegroundColor Cyan
+        $exe = Join-Path $env:TEMP 'color_organ_host_tests.exe'
+        $fft = Join-Path (Split-Path -Parent $root) 'libraries/arduinoFFT/src'
+        $src = Join-Path $root 'tests/host/test_main.cpp'
+        python -m ziglang c++ -std=c++17 -O1 -g -Wall -Wextra -Wshadow -fsanitize=undefined -fno-sanitize-recover=all `
+            -D_USE_MATH_DEFINES -isystem $fft $src (Join-Path $fft 'arduinoFFT.cpp') -o $exe
+        if ($LASTEXITCODE -ne 0) { throw 'Host tests did not compile.' }
+        & $exe
+    } else {
+        Write-Host '== host tests (WSL, g++ with ASan/UBSan) ==' -ForegroundColor Cyan
+        $wslRoot = '/mnt/' + $root.Substring(0, 1).ToLower() + $root.Substring(2).Replace([char]92, [char]47)
+        wsl -e sh -c "cd '$wslRoot' && sh tests/run_host_tests.sh"
+    }
     if ($LASTEXITCODE -ne 0) { throw 'Host tests failed - not building.' }
 }
 
