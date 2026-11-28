@@ -558,11 +558,8 @@ void runMode(uint32_t now) {
   switch (currentMode) {
     case MODE_COLOR_ORGAN:
       audioAnalyse(scaled);     // paced by the I2S read (16 ms per frame)
-      drawColorOrgan(scaled);
-      break;
-    case MODE_RANDOM_COLOR_ORGAN:
-      audioAnalyse(scaled);
-      drawRandomColorOrgan(scaled, now);
+      if (cfg.organLayoutRandom) drawRandomColorOrgan(scaled, now);
+      else drawColorOrgan(scaled);
       break;
     case MODE_CYCLER:
       if (frameDue(now, cfg.cyclerSpeed)) drawCycler();

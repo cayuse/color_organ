@@ -18,7 +18,7 @@
 #include "roofline.h"
 
 #define SETTINGS_MAGIC        0xABCEu
-#define SETTINGS_IMAGE_SIZE   94      // bytes of the EEPROM image this file owns
+#define SETTINGS_IMAGE_SIZE   95      // bytes of the EEPROM image this file owns
 #define EEPROM_SIZE           512     // size of the NVS blob (unchanged from v1)
 
 // Offsets inside the image. Gaps are legacy bytes that are preserved untouched.
@@ -38,7 +38,8 @@ enum : uint8_t {
   SO_ORGAN_BANDS    = 64,  // band tuning mode (v2.1; 0 = adaptive so older images get the new default)
   SO_ROOF           = 65,  // v2.2: source, colorMotion, brightMotion, direction, overlay, numColors,
                            //       dots, gap, spacing, speed, amount (65..75), 5 x RGB (76..90)
-  SO_ROOF_SHOW      = 91   // dwell s, mask u16 LE (91..93)
+  SO_ROOF_SHOW      = 91,  // dwell s, mask u16 LE (91..93)
+  SO_ORGAN_LAYOUT   = 94   // v2.2: 0 = block layout, 1 = random pixels (was mode 5)
 };
 
 enum : uint8_t { COLOR_ORDER_GRB = 0, COLOR_ORDER_RGB = 1 };
@@ -60,6 +61,7 @@ struct Settings {
   uint8_t  organVisualMode;        // VISUAL_*
   uint8_t  organMotionMode;        // MOTION_*
   uint8_t  organBandMode;          // BANDS_*
+  uint8_t  organLayoutRandom;      // 0 = layout.h blocks, 1 = every pixel a random band, reshuffled
 
   uint8_t  roofSource, roofColorMotion, roofBrightMotion, roofDirection, roofOverlay;   // roofline::*
   uint8_t  roofNumColors;          // 1..5
@@ -100,6 +102,7 @@ static inline void settingsDefaults(Settings &s) {
   s.organVisualMode = VISUAL_DIMMING;
   s.organMotionMode = MOTION_MIRRORED;
   s.organBandMode = BANDS_ADAPTIVE;
+  s.organLayoutRandom = 0;
   s.roofSource = roofline::SRC_BLOCKS;
   s.roofColorMotion = roofline::CM_FIXED;
   s.roofBrightMotion = roofline::BM_STEADY;
@@ -148,7 +151,9 @@ static inline void wrU16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p
 static inline void settingsSanitize(Settings &s) {
   Settings d;
   settingsDefaults(d);
+  if (s.mode == 5) { s.mode = MODE_COLOR_ORGAN; s.organLayoutRandom = 1; }   // 2.1's Random Color Organ
   if (!modeExists(s.mode)) s.mode = d.mode;
+  if (s.organLayoutRandom > 1) s.organLayoutRandom = d.organLayoutRandom;
   if (s.colorOrder > COLOR_ORDER_RGB) s.colorOrder = d.colorOrder;
   if (s.totalPixels < 1 || s.totalPixels > MAX_PIXELS) s.totalPixels = d.totalPixels;
   if (s.organPixelsPerChannel < 1 || s.organPixelsPerChannel > ORGAN_MAX_PPC) s.organPixelsPerChannel = d.organPixelsPerChannel;
@@ -209,6 +214,7 @@ static inline bool settingsDecode(const uint8_t *img, Settings &s) {
   s.roofShowDwellS = img[SO_ROOF_SHOW + 0];
   s.roofShowMask = rdU16(img + SO_ROOF_SHOW + 1);
   }
+  s.organLayoutRandom = img[SO_ORGAN_LAYOUT];
 
   s.cyclerSpeed = img[SO_CYCLER + 0];
   s.cyclerPixels = rdU16(img + SO_CYCLER + 2);
@@ -250,6 +256,7 @@ static inline void settingsEncode(const Settings &s, uint8_t *img) {
   memcpy(img + SO_ROOF + 11, s.roofColor, sizeof(s.roofColor));
   img[SO_ROOF_SHOW + 0] = s.roofShowDwellS;
   wrU16(img + SO_ROOF_SHOW + 1, s.roofShowMask);
+  img[SO_ORGAN_LAYOUT] = s.organLayoutRandom;
 
   img[SO_CYCLER + 0] = s.cyclerSpeed;
   wrU16(img + SO_CYCLER + 2, s.cyclerPixels);
@@ -275,5 +282,6 @@ static_assert(SO_SINGLE + 6 == SO_RANDOM_LEGACY, "single colour overlaps legacy 
 static_assert(SO_TOTAL_PIXELS + 2 == SO_ORGAN_BANDS, "band mode overlaps total pixels");
 static_assert(SO_ORGAN_BANDS + 1 == SO_ROOF, "roofline config overlaps band mode");
 static_assert(SO_ROOF + 11 + sizeof(((Settings *)0)->roofColor) == SO_ROOF_SHOW, "roofline colours overlap show config");
-static_assert(SO_ROOF_SHOW + 3 == SETTINGS_IMAGE_SIZE, "image size does not cover roofline show");
+static_assert(SO_ROOF_SHOW + 3 == SO_ORGAN_LAYOUT, "organ layout overlaps roofline show");
+static_assert(SO_ORGAN_LAYOUT + 1 == SETTINGS_IMAGE_SIZE, "image size does not cover organ layout");
 static_assert(SO_CHASE + 6 == SO_TOTAL_PIXELS, "chase config overlaps pixel count");

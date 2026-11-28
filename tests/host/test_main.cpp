@@ -387,6 +387,7 @@ TEST(settings_roundtrip) {
   a.gradientColors[4][2] = 9;
   a.bandColor[3][1] = 42;
   a.organBandMode = BANDS_FIXED;
+  a.organLayoutRandom = 1;
   a.roofOverlay = roofline::OV_SNOWFALL; a.roofColor[4][1] = 33; a.roofShowMask = 0x2A5; a.roofShowDwellS = 77;
   uint8_t img[SETTINGS_IMAGE_SIZE];
   memset(img, 0xEE, sizeof(img));
@@ -400,6 +401,7 @@ TEST(settings_roundtrip) {
   CHECK(img[SO_RANDOM_LEGACY] == 0xEE && img[SO_RANDOM_LEGACY + 1] == 0xEE);
   CHECK(img[47] == 0xEE);
   CHECK(img[SO_ORGAN_BANDS] == BANDS_FIXED);
+  CHECK(img[SO_ORGAN_LAYOUT] == 1);
   CHECK(img[SO_ROOF + 4] == roofline::OV_SNOWFALL && img[SO_ROOF + 11 + 13] == 33 && img[SO_ROOF_SHOW] == 77);
   // an image written by 2.0.x never touched byte 64: whatever is there (0x00
   // on a fresh blob, 0xFF on erased flash) must come up as the new default
@@ -449,7 +451,7 @@ static bool settingsInRange(const Settings &s) {
          (s.cyclerDirection == 1 || s.cyclerDirection == -1) &&
          s.gradientNumColors >= 2 && s.gradientNumColors <= 5 && s.gradientPixelsPerSegment <= 20 &&
          s.gradientBlendMode <= 1 && s.singlePixels >= 1 && s.singlePixels <= MAX_PIXELS &&
-         modeExists(s.mode) &&
+         modeExists(s.mode) && s.organLayoutRandom <= 1 &&
          s.roofSource < roofline::SRC_COUNT && s.roofColorMotion < roofline::CM_COUNT && s.roofBrightMotion < roofline::BM_COUNT &&
          s.roofDirection < roofline::DIR_COUNT && s.roofOverlay < roofline::OV_COUNT &&
          s.roofNumColors >= 1 && s.roofNumColors <= roofline::MAX_COLORS && s.roofDots >= 1 && s.roofDots <= 90 &&
@@ -723,20 +725,23 @@ TEST(roofline_long_run_is_stable) {
 }
 
 TEST(mode_helpers) {
-  CHECK(modeIsAudio(MODE_COLOR_ORGAN) && modeIsAudio(MODE_RANDOM_COLOR_ORGAN));
+  CHECK(modeIsAudio(MODE_COLOR_ORGAN) && !modeIsAudio(5));
   CHECK(!modeIsAudio(MODE_OFF) && !modeIsAudio(MODE_CYCLER) && !modeIsAudio(MODE_ROOFLINE) && !modeIsAudio(MODE_ROOFLINE_SHOW) && !modeIsAudio(200));
   Mode m = MODE_OFF;
   int existing = 0;
   for (int i = 0; i < MODE_COUNT; ++i) if (modeExists((uint8_t)i)) ++existing;
-  CHECK(existing == MODE_COUNT - 1 && !modeExists(3) && !modeExists(MODE_COUNT));
+  CHECK(existing == MODE_COUNT - 2 && !modeExists(3) && !modeExists(5) && !modeExists(MODE_COUNT));
   for (int i = 0; i < existing; ++i) { CHECK(modeExists(m)); m = modeNext(m); }
   CHECK(m == MODE_OFF);                                   // one full lap skips the retired number
-  CHECK(modeNext(250) == MODE_OFF && modeNext(2) == MODE_SINGLE_COLOR);
+  CHECK(modeNext(250) == MODE_OFF && modeNext(2) == MODE_SINGLE_COLOR && modeNext(4) == MODE_ROOFLINE);
   Settings s;
   settingsDefaults(s);
   s.mode = 3;
   settingsSanitize(s);
   CHECK(s.mode == MODE_OFF);                              // a saved pixel-chase mode falls back to off
+  s.mode = 5; s.organLayoutRandom = 0;
+  settingsSanitize(s);
+  CHECK(s.mode == MODE_COLOR_ORGAN && s.organLayoutRandom == 1);   // a saved random organ becomes the layout toggle
 }
 
 // ============================================================================ DSP

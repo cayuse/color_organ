@@ -264,7 +264,6 @@ void sendRootPage() {
   pageModeButton(MODE_COLOR_ORGAN, "", "/colororgan", "COLOR ORGAN");
   pageModeButton(MODE_CYCLER, "cycler-btn", "/cycler", "CYCLER");
   pageModeButton(MODE_SINGLE_COLOR, "singlecolor-btn", "/singlecolor", "SINGLE COLOR");
-  pageModeButton(MODE_RANDOM_COLOR_ORGAN, "", "/randomcolororgan", "RANDOM COLOR ORGAN");
   pageModeButton(MODE_ROOFLINE, "cycler-btn", "/roofline", "ROOFLINE");
   pageModeButton(MODE_ROOFLINE_SHOW, "cycler-btn", "/roofline", "ROOFLINE SHOW");
   pageHint("OFF switches immediately. The others open their settings page; press &quot;Switch&quot; there to start the mode.");
@@ -316,6 +315,9 @@ void sendColorOrganPage() {
   page.print("<p><button class='small' onclick=\"window.location.href='/colororgan?reset=1'\">Reset to Default Colors</button></p>");
 
   page.print("<hr><h2>Layout</h2>");
+  pageRadio("layout", "blocks", cfg.organLayoutRandom == 0, "Blocks (the pattern below)");
+  pageRadio("layout", "random", cfg.organLayoutRandom == 1, "Random pixels (reshuffled every 10 s)");
+  pageHint("Random gives every pixel one of the four bands at random; the sliders below only apply to Blocks.");
   pageSlider("Pixels per Channel", "ppc", "pixelsPerChannel", 1, ORGAN_MAX_PPC, cfg.organPixelsPerChannel, "upd()");
   pageSlider("Number of Repeats", "rep", "repeats", 1, ORGAN_MAX_REPEATS, cfg.organRepeats, "upd()");
   page.print("<div class='status' id='sum'></div>"
@@ -494,19 +496,6 @@ void sendRooflinePage() {
   page.end();
 }
 
-void sendRandomColorOrganPage() {
-  pageHead("Random Color Organ Mode - vTree-mini", "Random Color Organ Mode");
-  pageModeStatus(MODE_RANDOM_COLOR_ORGAN, "Audio-reactive visualization with random pixel distribution",
-                 "/randomcolororgan", nullptr, "RANDOM COLOR ORGAN");
-  page.print("<h2>Band Colors</h2>");
-  pageBandColorPickers();
-  pageHint("Shared with Color Organ mode.");
-  page.printf("<p><small>Every one of the %u pixels is assigned to one of the 4 bands at random, "
-              "and the assignment is reshuffled every 10 seconds.</small></p>", (unsigned)cfg.totalPixels);
-  page.print(BACK_BUTTON);
-  page.end();
-}
-
 // ---------------------------------------------------------------- handlers
 void handleRoot() {
   bool stripChanged = false;
@@ -588,6 +577,11 @@ void handleColorOrgan() {
     if (m == "forward") { cfg.organMotionMode = MOTION_FORWARD; settingsMarkDirty(); }
     else if (m == "mirrored") { cfg.organMotionMode = MOTION_MIRRORED; settingsMarkDirty(); }
   }
+  if (server.hasArg("layout")) {
+    String m = server.arg("layout");
+    if (m == "blocks") { cfg.organLayoutRandom = 0; settingsMarkDirty(); }
+    else if (m == "random") { cfg.organLayoutRandom = 1; g_reshuffleNow = true; settingsMarkDirty(); }
+  }
   if (server.hasArg("bandMode")) {
     String m = server.arg("bandMode");
     if (m == "adaptive") { cfg.organBandMode = BANDS_ADAPTIVE; settingsMarkDirty(); }
@@ -665,12 +659,6 @@ void handleRoofline() {
     if (argHexColor(name, rgb)) { memcpy(cfg.roofColor[i], rgb, 3); settingsMarkDirty(); }
   }
   finishRequest("/roofline", sendRooflinePage);
-}
-
-void handleRandomColorOrgan() {
-  if (argSwitchRequested()) requestMode(MODE_RANDOM_COLOR_ORGAN);
-  handleBandColorArgs();
-  finishRequest("/randomcolororgan", sendRandomColorOrganPage);
 }
 
 // ---------------------------------------------------------------- LED mapper API
@@ -1028,7 +1016,6 @@ void setupWebServer() {
   server.on("/colororgan", handleColorOrgan);
   server.on("/cycler", handleCycler);
   server.on("/singlecolor", handleSingleColor);
-  server.on("/randomcolororgan", handleRandomColorOrgan);
   server.on("/roofline", handleRoofline);
   server.on("/status", handleStatus);
   server.on("/spectrum", handleSpectrum);

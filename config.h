@@ -51,18 +51,18 @@ enum Mode : uint8_t {
   MODE_CYCLER = 2,
   // 3 was PIXEL_CHASE (removed in 2.2; the number stays reserved so saved modes keep their meaning)
   MODE_SINGLE_COLOR = 4,
-  MODE_RANDOM_COLOR_ORGAN = 5,
+  // 5 was RANDOM_COLOR_ORGAN (folded into COLOR_ORGAN's layout setting in 2.2; a saved 5 migrates)
   MODE_ROOFLINE = 6,          // one pick per axis (roofline.h)
   MODE_ROOFLINE_SHOW = 7,     // rotates through the built-in scenes
   MODE_COUNT
 };
 
 static inline bool modeIsAudio(uint8_t m) {
-  return m == MODE_COLOR_ORGAN || m == MODE_RANDOM_COLOR_ORGAN;
+  return m == MODE_COLOR_ORGAN;
 }
 
 static inline bool modeExists(uint8_t m) {
-  return m < MODE_COUNT && m != 3;
+  return m < MODE_COUNT && m != 3 && m != 5;
 }
 
 static inline Mode modeNext(uint8_t m) {
