@@ -271,6 +271,8 @@ void sendRootPage() {
   pageModeButton(MODE_PIXEL_CHASE, "pixelchase-btn", "/pixelchase", "PIXEL CHASE");
   pageModeButton(MODE_SINGLE_COLOR, "singlecolor-btn", "/singlecolor", "SINGLE COLOR");
   pageModeButton(MODE_RANDOM_COLOR_ORGAN, "", "/randomcolororgan", "RANDOM COLOR ORGAN");
+  pageModeButton(MODE_ROOFLINE, "cycler-btn", "/roofline", "ROOFLINE");
+  pageModeButton(MODE_ROOFLINE_SHOW, "cycler-btn", "/roofline", "ROOFLINE SHOW");
   pageHint("OFF switches immediately. The others open their settings page; press &quot;Switch&quot; there to start the mode.");
 
   page.print("<hr><h2>Strip</h2>");
@@ -435,6 +437,71 @@ void sendSingleColorPage() {
   page.end();
 }
 
+// ---------------------------------------------------------------- roofline
+static const char *const ROOF_SOURCES[roofline::SRC_COUNT] = {
+  "Single colour", "Blocks (bulbs per colour)", "Scattered", "Gradient", "Mirrored gradient", "Rainbow" };
+static const char *const ROOF_CMOTIONS[roofline::CM_COUNT] = {
+  "Fixed", "Step to next colour", "Slide along the string", "Hue drift", "Breathe between colours", "Reshuffle (scattered)" };
+static const char *const ROOF_BMOTIONS[roofline::BM_COUNT] = {
+  "Steady", "Waves", "Comet", "Paint (fill, then clear)", "Stacker", "Breathe (slo-glo)", "Pulse", "Sequential blocks", "Firework" };
+static const char *const ROOF_DIRS[roofline::DIR_COUNT] = { "Forward", "Backward", "Middle out", "Out to middle" };
+static const char *const ROOF_OVERLAYS[roofline::OV_COUNT] = {
+  "None", "Twinkle", "Sparkle", "Glisten", "Candle flicker", "Snowfall", "Lightning" };
+
+void pageSelect(const char *label, const char *arg, const char *const *names, int count, int value) {
+  page.printf("<label>%s:</label><select onchange=\"set('%s='+this.value)\">", label, arg);
+  for (int i = 0; i < count; ++i) {
+    char v[12];
+    snprintf(v, sizeof(v), "%d", i);
+    pageOption(v, value == i, names[i]);
+  }
+  page.print("</select>");
+}
+
+void sendRooflinePage() {
+  pageHead("Roofline - vTree-mini", "Roofline");
+  pageModeStatus(MODE_ROOFLINE, "Roofline pattern running", "/roofline", "cycler-btn", "ROOFLINE");
+  pageModeStatus(MODE_ROOFLINE_SHOW, "Roofline show running (scenes rotate)", "/roofline?show=1", "cycler-btn", "ROOFLINE SHOW");
+  pageHint("Pattern shows one pick from each list below. Show rotates through the scenes ticked at the bottom, "
+           "using the same colours, bulbs per colour, gap and spacing.");
+
+  page.print("<hr><h2>Colours</h2>");
+  pageSlider("Colours used", "nc", "ncolors", 1, roofline::MAX_COLORS, cfg.roofNumColors, "dim()");
+  page.print("<br>");
+  for (int i = 0; i < roofline::MAX_COLORS; ++i) {
+    page.printf("<label class='opt' id='gl%d'>%d <input type='color' value='", i, i + 1);
+    pageHex(cfg.roofColor[i]);
+    page.printf("' onchange=\"set('color_%d='+this.value.substring(1))\"></label>", i);
+  }
+  pageSelect("Colour layout", "source", ROOF_SOURCES, roofline::SRC_COUNT, cfg.roofSource);
+  pageSelect("Colour motion", "cmotion", ROOF_CMOTIONS, roofline::CM_COUNT, cfg.roofColorMotion);
+  pageSlider("Bulbs per colour", "dots", "dots", 1, 90, cfg.roofDots, nullptr);
+  pageSlider("Dark bulbs between colours", "gap", "gap", 0, 20, cfg.roofGap, nullptr);
+  pageSlider("Bulb spacing (light every n-th pixel)", "sp", "spacing", 1, 12, cfg.roofSpacing, nullptr);
+
+  page.print("<hr><h2>Motion</h2>");
+  pageSelect("Brightness motion", "bmotion", ROOF_BMOTIONS, roofline::BM_COUNT, cfg.roofBrightMotion);
+  pageSelect("Direction", "dir", ROOF_DIRS, roofline::DIR_COUNT, cfg.roofDirection);
+  pageSlider("Speed", "spd", "speed", 1, 100, cfg.roofSpeed, nullptr);
+
+  page.print("<hr><h2>Overlay</h2>");
+  pageSelect("Sparkle", "overlay", ROOF_OVERLAYS, roofline::OV_COUNT, cfg.roofOverlay);
+  pageSlider("Amount", "am", "amount", 0, 100, cfg.roofAmount, nullptr);
+
+  page.print("<hr><h2>Show</h2>");
+  pageSlider("Seconds per scene", "dw", "dwell", 5, 240, cfg.roofShowDwellS, nullptr);
+  page.print("<div>");
+  for (int i = 0; i < roofline::SCENE_COUNT; ++i) {
+    page.printf("<label class='opt'><input type='checkbox' %s onchange=\"set('scene=%d&on='+(this.checked?1:0))\"> %s</label>",
+                (cfg.roofShowMask & (1u << i)) ? "checked" : "", i, roofline::SCENES[i].name);
+  }
+  page.print("</div>");
+  page.print("<script>function dim(){var n=+document.getElementById('ncS').value;"
+             "for(var i=0;i<5;i++)document.getElementById('gl'+i).style.opacity=(i<n)?1:0.3;}dim();</script>");
+  page.print(BACK_BUTTON);
+  page.end();
+}
+
 void sendRandomColorOrganPage() {
   pageHead("Random Color Organ Mode - vTree-mini", "Random Color Organ Mode");
   pageModeStatus(MODE_RANDOM_COLOR_ORGAN, "Audio-reactive visualization with random pixel distribution",
@@ -584,6 +651,39 @@ void handleSingleColor() {
   if (argRGB(rgb)) { memcpy(cfg.singleColor, rgb, 3); g_forceDraw = true; settingsMarkDirty(); }
   if (argLongClamped("pixels", 1, MAX_PIXELS, v)) { cfg.singlePixels = (uint16_t)v; settingsMarkDirty(); }
   finishRequest("/singlecolor", sendSingleColorPage);
+}
+
+void handleRoofline() {
+  if (argSwitchRequested()) requestMode(MODE_ROOFLINE);
+  if (server.hasArg("show") && server.arg("show") == "1") requestMode(MODE_ROOFLINE_SHOW);
+
+  long v;
+  if (argLong("source", 0, roofline::SRC_COUNT - 1, v)) { cfg.roofSource = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("cmotion", 0, roofline::CM_COUNT - 1, v)) { cfg.roofColorMotion = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("bmotion", 0, roofline::BM_COUNT - 1, v)) { cfg.roofBrightMotion = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("dir", 0, roofline::DIR_COUNT - 1, v)) { cfg.roofDirection = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("overlay", 0, roofline::OV_COUNT - 1, v)) { cfg.roofOverlay = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("ncolors", 1, roofline::MAX_COLORS, v)) { cfg.roofNumColors = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("dots", 1, 90, v)) { cfg.roofDots = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("gap", 0, 20, v)) { cfg.roofGap = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("spacing", 1, 12, v)) { cfg.roofSpacing = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("speed", 1, 100, v)) { cfg.roofSpeed = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("amount", 0, 100, v)) { cfg.roofAmount = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("dwell", 5, 240, v)) { cfg.roofShowDwellS = (uint8_t)v; settingsMarkDirty(); }
+  long on;
+  if (argLong("scene", 0, roofline::SCENE_COUNT - 1, v) && argLong("on", 0, 1, on)) {
+    uint16_t bit = (uint16_t)(1u << v);
+    cfg.roofShowMask = (uint16_t)(on ? (cfg.roofShowMask | bit) : (cfg.roofShowMask & ~bit));
+    if (cfg.roofShowMask == 0) cfg.roofShowMask = bit;     // never an empty show
+    settingsMarkDirty();
+  }
+  for (int i = 0; i < roofline::MAX_COLORS; ++i) {
+    char name[12];
+    snprintf(name, sizeof(name), "color_%d", i);
+    uint8_t rgb[3];
+    if (argHexColor(name, rgb)) { memcpy(cfg.roofColor[i], rgb, 3); settingsMarkDirty(); }
+  }
+  finishRequest("/roofline", sendRooflinePage);
 }
 
 void handleRandomColorOrgan() {
@@ -1003,6 +1103,7 @@ void setupWebServer() {
   server.on("/pixelchase", handlePixelChase);
   server.on("/singlecolor", handleSingleColor);
   server.on("/randomcolororgan", handleRandomColorOrgan);
+  server.on("/roofline", handleRoofline);
   server.on("/status", handleStatus);
   server.on("/spectrum", handleSpectrum);
 

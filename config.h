@@ -56,6 +56,8 @@ enum Mode : uint8_t {
   MODE_PIXEL_CHASE = 3,
   MODE_SINGLE_COLOR = 4,
   MODE_RANDOM_COLOR_ORGAN = 5,
+  MODE_ROOFLINE = 6,          // one pick per axis (roofline.h)
+  MODE_ROOFLINE_SHOW = 7,     // rotates through the built-in scenes
   MODE_COUNT
 };
 

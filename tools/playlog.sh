@@ -24,7 +24,9 @@ except Exception:
 ')
   fi
   n=$((n + 1))
-  SONG="$song" curl -sS -m 3 "http://$host/status?peek=1" 2>/dev/null | python3 -c '
+  SONG="$song"
+  export SONG
+  curl -sS -m 3 "http://$host/status?peek=1" 2>/dev/null | python3 -c '
 import json, sys, time, os
 try:
     j = json.load(sys.stdin)

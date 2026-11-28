@@ -23,6 +23,7 @@
 #include "../../layout.h"
 #include "../../settings.h"
 #include "../../bandtune.h"
+#include "../../roofline.h"
 
 // The same FFT library the firmware uses (its non-Arduino code path).
 #include "arduinoFFT.h"
@@ -387,6 +388,7 @@ TEST(settings_roundtrip) {
   a.chasePixels = 500;
   a.bandColor[3][1] = 42;
   a.organBandMode = BANDS_FIXED;
+  a.roofOverlay = roofline::OV_SNOWFALL; a.roofColor[4][1] = 33; a.roofShowMask = 0x2A5; a.roofShowDwellS = 77;
   uint8_t img[SETTINGS_IMAGE_SIZE];
   memset(img, 0xEE, sizeof(img));
   settingsEncode(a, img);
@@ -399,6 +401,7 @@ TEST(settings_roundtrip) {
   CHECK(img[SO_RANDOM_LEGACY] == 0xEE && img[SO_RANDOM_LEGACY + 1] == 0xEE);
   CHECK(img[47] == 0xEE);
   CHECK(img[SO_ORGAN_BANDS] == BANDS_FIXED);
+  CHECK(img[SO_ROOF + 4] == roofline::OV_SNOWFALL && img[SO_ROOF + 11 + 13] == 33 && img[SO_ROOF_SHOW] == 77);
   // an image written by 2.0.x never touched byte 64: whatever is there (0x00
   // on a fresh blob, 0xFF on erased flash) must come up as the new default
   img[SO_ORGAN_BANDS] = 0xFF; CHECK(settingsDecode(img, b)); CHECK(b.organBandMode == BANDS_ADAPTIVE);
@@ -435,6 +438,7 @@ TEST(settings_v1_image_is_read_correctly) {
   CHECK(s.chaseSpeed == 25 && s.chaseColor[1] == 5 && s.chasePixels == 10);
   CHECK(s.totalPixels == 120);
   CHECK(s.organBandMode == BANDS_ADAPTIVE);
+  CHECK(s.roofSource == roofline::SRC_BLOCKS && s.roofShowMask == 0x3FFF && s.roofShowDwellS == 30);   // v2.2 defaults
 }
 
 static bool settingsInRange(const Settings &s) {
@@ -446,7 +450,13 @@ static bool settingsInRange(const Settings &s) {
          (s.cyclerDirection == 1 || s.cyclerDirection == -1) &&
          s.gradientNumColors >= 2 && s.gradientNumColors <= 5 && s.gradientPixelsPerSegment <= 20 &&
          s.gradientBlendMode <= 1 && s.singlePixels >= 1 && s.singlePixels <= MAX_PIXELS &&
-         s.chaseSpeed >= 25 && s.chaseSpeed <= 150 && s.chasePixels >= 1 && s.chasePixels <= MAX_PIXELS;
+         s.chaseSpeed >= 25 && s.chaseSpeed <= 150 && s.chasePixels >= 1 && s.chasePixels <= MAX_PIXELS &&
+         s.roofSource < roofline::SRC_COUNT && s.roofColorMotion < roofline::CM_COUNT && s.roofBrightMotion < roofline::BM_COUNT &&
+         s.roofDirection < roofline::DIR_COUNT && s.roofOverlay < roofline::OV_COUNT &&
+         s.roofNumColors >= 1 && s.roofNumColors <= roofline::MAX_COLORS && s.roofDots >= 1 && s.roofDots <= 90 &&
+         s.roofGap <= 20 && s.roofSpacing >= 1 && s.roofSpacing <= 12 && s.roofSpeed >= 1 && s.roofSpeed <= 100 &&
+         s.roofAmount <= 100 && s.roofShowDwellS >= 5 && s.roofShowDwellS <= 240 &&
+         s.roofShowMask != 0 && s.roofShowMask < (1u << roofline::SCENE_COUNT);
 }
 
 TEST(settings_garbage_never_yields_out_of_range_values) {
@@ -466,9 +476,256 @@ TEST(settings_garbage_never_yields_out_of_range_values) {
   CHECK(s.totalPixels == DEFAULT_PIXELS && s.mode == MODE_OFF);
 }
 
+// ============================================================================ roofline
+struct RoofFrame {
+  uint8_t px[MAX_PIXELS][3];
+  int n = 0, writes = 0, bad = 0;
+  void clear(int count) { n = count; writes = 0; bad = 0; memset(px, 0, sizeof(px)); }
+  void set(int i, uint8_t r, uint8_t g, uint8_t b) {
+    ++writes;
+    if (i < 0 || i >= n) { ++bad; return; }
+    px[i][0] = r; px[i][1] = g; px[i][2] = b;
+  }
+  bool lit(int i) const { return px[i][0] | px[i][1] | px[i][2]; }
+  int litCount() const { int c = 0; for (int i = 0; i < n; ++i) if (lit(i)) ++c; return c; }
+};
+static RoofFrame g_frame;
+static void roofDefaults(roofline::Config &c, int n) {
+  Settings s;
+  settingsDefaults(s);
+  s.totalPixels = (uint16_t)n;
+  settingsRoofConfig(s, c);
+  c.brightness = 255;
+  c.overlay = roofline::OV_NONE;
+}
+static void roofStep(roofline::State &st, const roofline::Config &c, uint32_t dt) {
+  roofline::Config cc = c;
+  roofline::sanitize(cc);
+  g_frame.clear(cc.totalPixels);
+  roofline::step(st, c, dt, [](int i, uint8_t r, uint8_t g, uint8_t b) { g_frame.set(i, r, g, b); });
+}
+
+TEST(roofline_every_combination_writes_every_pixel_once) {
+  // Every source x colour motion x brightness motion x direction x overlay at
+  // several strip lengths: exactly one write per pixel, all in range, under
+  // the sanitizers. Also with hostile values and a huge frame interval.
+  static roofline::State st;
+  st.reset(7);
+  const int lengths[5] = {1, 2, 7, 64, 500};
+  for (int L = 0; L < 5; ++L) {
+    for (int src = 0; src < roofline::SRC_COUNT; ++src)
+    for (int cm = 0; cm < roofline::CM_COUNT; ++cm)
+    for (int bm = 0; bm < roofline::BM_COUNT; ++bm)
+    for (int dir = 0; dir < roofline::DIR_COUNT; ++dir)
+    for (int ov = 0; ov < roofline::OV_COUNT; ++ov) {
+      roofline::Config c;
+      roofDefaults(c, lengths[L]);
+      c.source = (uint8_t)src; c.colorMotion = (uint8_t)cm; c.brightMotion = (uint8_t)bm;
+      c.direction = (uint8_t)dir; c.overlay = (uint8_t)ov;
+      c.numColors = (uint8_t)(1 + (src + cm) % 5); c.dots = (uint8_t)(1 + bm * 7); c.gap = (uint8_t)(dir * 3);
+      c.spacing = (uint8_t)(1 + ov); c.speed = (uint8_t)(1 + src * 19); c.amount = (uint8_t)(ov * 16);
+      st.resetAnimation();
+      for (int f = 0; f < 3; ++f) {
+        roofStep(st, c, (f == 2) ? 100000u : 20u);
+        CHECK(g_frame.bad == 0 && g_frame.writes == lengths[L]);
+      }
+    }
+  }
+  // garbage config: sanitised, still one write per pixel
+  roofline::Config c;
+  memset(&c, 0xFF, sizeof(c));
+  roofStep(st, c, 0);
+  CHECK(g_frame.bad == 0 && g_frame.writes == MAX_PIXELS);
+  memset(&c, 0, sizeof(c));
+  roofStep(st, c, 20);
+  CHECK(g_frame.bad == 0 && g_frame.writes == 1);
+}
+
+TEST(roofline_blocks_gap_spacing_and_slide_are_exact) {
+  static roofline::State st;
+  st.reset(1);
+  roofline::Config c;
+  roofDefaults(c, 24);
+  c.source = roofline::SRC_BLOCKS; c.numColors = 2; c.dots = 3; c.gap = 1;    // red red red . green green green .
+  memcpy(c.color[0], "\xff\x00\x00", 3); memcpy(c.color[1], "\x00\xff\x00", 3);
+  roofStep(st, c, 20);
+  for (int i = 0; i < 24; ++i) {
+    int u = i % 8;
+    if (u < 3) CHECK(g_frame.px[i][0] == 255 && g_frame.px[i][1] == 0);
+    else if (u == 3 || u == 7) CHECK(!g_frame.lit(i));
+    else CHECK(g_frame.px[i][1] == 255 && g_frame.px[i][0] == 0);
+  }
+  // spacing 3: only every third pixel may be lit
+  c.spacing = 3;
+  roofStep(st, c, 20);
+  for (int i = 0; i < 24; ++i) if (i % 3) CHECK(!g_frame.lit(i));
+  CHECK(g_frame.lit(0) && g_frame.lit(6));
+  c.spacing = 1;
+  // slide: after one pixel-period the pattern has moved one pixel (forward = toward lower index)
+  c.colorMotion = roofline::CM_SLIDE; c.speed = 50;    // 40 ms per pixel
+  st.resetAnimation();
+  roofStep(st, c, 1);
+  uint8_t before[24][3]; memcpy(before, g_frame.px, sizeof(before));
+  roofStep(st, c, 40);
+  for (int i = 0; i < 23; ++i) CHECK(memcmp(g_frame.px[i], before[i + 1], 3) == 0);
+  // backward direction mirrors the forward frame exactly (pattern length divides the strip)
+  c.colorMotion = roofline::CM_FIXED;
+  c.direction = roofline::DIR_FORWARD; roofStep(st, c, 20);
+  memcpy(before, g_frame.px, sizeof(before));
+  c.direction = roofline::DIR_BACKWARD; roofStep(st, c, 20);
+  for (int i = 0; i < 24; ++i) CHECK(memcmp(g_frame.px[i], before[23 - i], 3) == 0);
+  // global brightness scales everything
+  c.direction = roofline::DIR_FORWARD; c.brightness = 128; roofStep(st, c, 20);
+  CHECK(g_frame.px[0][0] == 128);
+}
+
+TEST(roofline_colour_step_and_single) {
+  static roofline::State st;
+  st.reset(1);
+  roofline::Config c;
+  roofDefaults(c, 10);
+  c.source = roofline::SRC_SINGLE; c.numColors = 3; c.colorMotion = roofline::CM_STEP; c.speed = 50;   // 1000 ms per step
+  memcpy(c.color[0], "\xff\x00\x00", 3); memcpy(c.color[1], "\x00\xff\x00", 3); memcpy(c.color[2], "\x00\x00\xff", 3);
+  roofStep(st, c, 20);
+  CHECK(g_frame.px[0][0] == 255 && g_frame.px[9][0] == 255);
+  for (int f = 0; f < 50; ++f) roofStep(st, c, 20);          // 1000 ms more
+  CHECK(g_frame.px[0][1] == 255 && g_frame.px[0][0] == 0);
+  for (int f = 0; f < 100; ++f) roofStep(st, c, 20);         // 2000 ms: blue then back to red
+  CHECK(g_frame.px[0][0] == 255);
+}
+
+TEST(roofline_comet_travels_and_paint_fills) {
+  static roofline::State st;
+  st.reset(3);
+  roofline::Config c;
+  roofDefaults(c, 100);
+  c.source = roofline::SRC_SINGLE; c.brightMotion = roofline::BM_COMET; c.speed = 50;   // 4 s per pass
+  st.resetAnimation();
+  int firstLit = -1, lastSeen = -1;
+  bool everyPixelLitOnce = true;
+  static bool seen[100]; memset(seen, 0, sizeof(seen));
+  for (int f = 0; f < 200; ++f) {                            // one full pass
+    roofStep(st, c, 20);
+    int lo = -1, hi = -1;
+    for (int i = 0; i < 100; ++i) if (g_frame.lit(i)) { if (lo < 0) lo = i; hi = i; seen[i] = true; }
+    if (lo >= 0) { if (firstLit < 0) firstLit = hi; CHECK(hi >= lastSeen - 1); lastSeen = hi; CHECK(hi - lo < 13); }
+  }
+  for (int i = 0; i < 100; ++i) if (!seen[i]) everyPixelLitOnce = false;
+  CHECK(everyPixelLitOnce);
+  // middle-out: symmetric about the centre
+  c.direction = roofline::DIR_MIDDLE_OUT;
+  st.resetAnimation();
+  for (int f = 0; f < 30; ++f) roofStep(st, c, 20);
+  for (int i = 0; i < 50; ++i) CHECK(g_frame.lit(i) == g_frame.lit(99 - i));
+  // paint: the lit region grows from the start, then clears
+  c.direction = roofline::DIR_FORWARD; c.brightMotion = roofline::BM_PAINT;   // 6 s per cycle
+  st.resetAnimation();
+  int prev = 0;
+  for (int f = 0; f < 150; ++f) { roofStep(st, c, 20); int k = g_frame.litCount(); CHECK(k >= prev); prev = k; }
+  CHECK(prev >= 99);
+  roofStep(st, c, 20); prev = g_frame.litCount();          // the first frame of the clearing half
+  for (int f = 0; f < 149; ++f) { roofStep(st, c, 20); int k = g_frame.litCount(); CHECK(k <= prev); prev = k; }
+  CHECK(prev <= 1);
+  // stacker ends up full, then clears
+  c.brightMotion = roofline::BM_STACKER; c.dots = 10; c.speed = 100;
+  st.resetAnimation();
+  int maxLit = 0;
+  for (int f = 0; f < 3000; ++f) { roofStep(st, c, 20); int k = g_frame.litCount(); if (k > maxLit) maxLit = k; }
+  CHECK(maxLit == 100);
+}
+
+TEST(roofline_overlays_stay_within_bounds) {
+  static roofline::State st;
+  st.reset(5);
+  roofline::Config c;
+  roofDefaults(c, 200);
+  c.source = roofline::SRC_SINGLE; memcpy(c.color[0], "\x80\x40\x20", 3);
+  // twinkle: never brighter than the colour, never darker than ~25 %
+  c.overlay = roofline::OV_TWINKLE; c.amount = 100;
+  for (int f = 0; f < 400; ++f) {
+    roofStep(st, c, 20);
+    for (int i = 0; i < 200; ++i) { CHECK(g_frame.px[i][0] <= 128 && g_frame.px[i][0] >= 31); }
+  }
+  // sparkle with amount 0 never flashes once the start-up flashes have decayed
+  c.overlay = roofline::OV_SPARKLE; c.amount = 0;
+  for (int f = 0; f < 50; ++f) roofStep(st, c, 20);
+  for (int i = 0; i < 200; ++i) CHECK(g_frame.px[i][0] == 128 && g_frame.px[i][2] == 32);
+  // sparkle with amount 100: flashes appear (white-ish) and nothing is ever dimmer than the base
+  c.amount = 100;
+  int flashes = 0;
+  for (int f = 0; f < 100; ++f) {
+    roofStep(st, c, 20);
+    for (int i = 0; i < 200; ++i) { CHECK(g_frame.px[i][0] >= 128); if (g_frame.px[i][2] > 32) ++flashes; }
+  }
+  CHECK(flashes > 100);
+  // snowfall: at most a few white pixels, moving
+  c.overlay = roofline::OV_SNOWFALL; c.amount = 0;    // one flake
+  for (int f = 0; f < 10; ++f) roofStep(st, c, 20);
+  int whites = 0;
+  for (int i = 0; i < 200; ++i) if (g_frame.px[i][2] == 255) ++whites;
+  CHECK(whites == 1);
+}
+
+TEST(roofline_show_rotates_through_enabled_scenes) {
+  static roofline::State st;
+  st.reset(9);
+  roofline::Config user, c;
+  roofDefaults(user, 50);
+  for (int i = 0; i < roofline::SCENE_COUNT; ++i) {
+    roofline::sceneConfig(i, user, c);
+    CHECK(c.source < roofline::SRC_COUNT && c.colorMotion < roofline::CM_COUNT && c.brightMotion < roofline::BM_COUNT);
+    CHECK(c.direction < roofline::DIR_COUNT && c.overlay < roofline::OV_COUNT && c.speed >= 1 && c.speed <= 100);
+    CHECK(roofline::SCENES[i].name != nullptr);
+    for (int f = 0; f < 5; ++f) { roofStep(st, c, 20); CHECK(g_frame.bad == 0 && g_frame.writes == 50); }
+  }
+  // mask with scenes 1 and 4: starts on an enabled one, alternates every dwell
+  st.reset(9);
+  const uint16_t mask = (1u << 1) | (1u << 4);
+  int sc = roofline::showAdvance(st, mask, 5000, 20);
+  CHECK(sc == 1);
+  for (int f = 0; f < 248; ++f) sc = roofline::showAdvance(st, mask, 5000, 20);   // 4980 ms in
+  CHECK(sc == 1);
+  sc = roofline::showAdvance(st, mask, 5000, 20);                                   // 5000 ms: switch
+  CHECK(sc == 4);
+  for (int f = 0; f < 250; ++f) sc = roofline::showAdvance(st, mask, 5000, 20);
+  CHECK(sc == 1);
+  // empty mask -> scene 0; huge dt is clamped; dwell below 1 s is raised
+  CHECK(roofline::showAdvance(st, 0, 10, 1000000u) == 0);
+  // 24 hours of show with every scene: always a valid scene, every scene visited
+  st.reset(11);
+  static bool visited[roofline::SCENE_COUNT]; memset(visited, 0, sizeof(visited));
+  for (int f = 0; f < 24 * 3600 * 50; ++f) {
+    int k = roofline::showAdvance(st, 0x3FFF, 30000, 20);
+    CHECK(k >= 0 && k < roofline::SCENE_COUNT);
+    visited[k] = true;
+  }
+  for (int i = 0; i < roofline::SCENE_COUNT; ++i) CHECK(visited[i]);
+}
+
+TEST(roofline_long_run_is_stable) {
+  // ~20 minutes of frames at 500 pixels with the config changing every "minute":
+  // every write in range, no sanitizer finding, clocks keep wrapping cleanly.
+  static roofline::State st;
+  st.reset(13);
+  std::mt19937 rng(77);
+  roofline::Config c;
+  roofDefaults(c, 500);
+  for (int f = 0; f < 20 * 60 * 50; ++f) {
+    if (f % 3000 == 0) {
+      c.source = (uint8_t)(rng() % roofline::SRC_COUNT); c.colorMotion = (uint8_t)(rng() % roofline::CM_COUNT);
+      c.brightMotion = (uint8_t)(rng() % roofline::BM_COUNT); c.direction = (uint8_t)(rng() % roofline::DIR_COUNT);
+      c.overlay = (uint8_t)(rng() % roofline::OV_COUNT); c.numColors = (uint8_t)(1 + rng() % 5);
+      c.dots = (uint8_t)(1 + rng() % 90); c.gap = (uint8_t)(rng() % 21); c.spacing = (uint8_t)(1 + rng() % 12);
+      c.speed = (uint8_t)(1 + rng() % 100); c.amount = (uint8_t)(rng() % 101);
+    }
+    roofStep(st, c, 15u + (uint32_t)(rng() % 20u));
+    if ((f & 255) == 0) CHECK(g_frame.bad == 0 && g_frame.writes == 500);
+  }
+}
+
 TEST(mode_helpers) {
   CHECK(modeIsAudio(MODE_COLOR_ORGAN) && modeIsAudio(MODE_RANDOM_COLOR_ORGAN));
-  CHECK(!modeIsAudio(MODE_OFF) && !modeIsAudio(MODE_CYCLER) && !modeIsAudio(200));
+  CHECK(!modeIsAudio(MODE_OFF) && !modeIsAudio(MODE_CYCLER) && !modeIsAudio(MODE_ROOFLINE) && !modeIsAudio(MODE_ROOFLINE_SHOW) && !modeIsAudio(200));
   Mode m = MODE_OFF;
   for (int i = 0; i < MODE_COUNT; ++i) { CHECK(m < MODE_COUNT); m = modeNext(m); }
   CHECK(m == MODE_OFF);

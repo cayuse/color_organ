@@ -43,6 +43,7 @@
 
 #include "config.h"
 #include "bandtune.h"
+#include "roofline.h"
 #include "timeutil.h"
 #include "colorutil.h"
 #include "dsp.h"
@@ -104,6 +105,7 @@ dsp::Tables    g_tables;
 dsp::DcBlocker g_dc;
 dsp::BandState g_bands;
 bandtune::State g_tune;      // self-tuning band edges; learned once per power-on, kept across mode changes
+roofline::State g_roof;      // roofline shows (per-bulb overlay state, clocks)
 
 // --- network
 bool     g_netUp = false;
@@ -402,6 +404,7 @@ void enterMode(Mode m) {
   g_chaseIndex = 0;
   g_reshuffleNow = true;
   g_forceDraw = true;
+  g_roof.reset(esp_random());
   stripBlank();
 }
 
@@ -640,6 +643,26 @@ bool frameDue(uint32_t now, uint32_t intervalMs) {
   return true;
 }
 
+void drawRoofline(uint32_t now, bool show) {
+  static bool     haveLast = false;
+  static uint32_t lastMs = 0;
+  uint32_t dt = haveLast ? (now - lastMs) : 20;
+  lastMs = now;
+  haveLast = true;
+  roofline::Config c;
+  settingsRoofConfig(cfg, c);
+  c.totalPixels = strip->numPixels();
+  c.brightness = cfg.brightness;
+  if (show) {
+    int scene = roofline::showAdvance(g_roof, cfg.roofShowMask, (uint32_t)cfg.roofShowDwellS * 1000u, dt);
+    roofline::sceneConfig(scene, c, c);
+  }
+  roofline::step(g_roof, c, dt, [](int i, uint8_t r, uint8_t g, uint8_t b) {
+    strip->setPixelColor((uint16_t)i, r, g, b);
+  });
+  stripShow();
+}
+
 void runMode(uint32_t now) {
   float scaled[dsp::NUM_BANDS];
   switch (currentMode) {
@@ -660,6 +683,12 @@ void runMode(uint32_t now) {
     case MODE_SINGLE_COLOR:
       // Re-sent 10x a second so a glitched pixel heals itself.
       if (frameDue(now, 100)) drawSingleColor();
+      break;
+    case MODE_ROOFLINE:
+      if (frameDue(now, 20)) drawRoofline(now, false);
+      break;
+    case MODE_ROOFLINE_SHOW:
+      if (frameDue(now, 20)) drawRoofline(now, true);
       break;
     case MODE_OFF:
     default:
