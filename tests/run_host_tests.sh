@@ -24,4 +24,8 @@ g++ -std=c++17 -O1 -g -Wall -Wextra -Wshadow -Wconversion -Wno-sign-conversion $
 # under high-entropy address randomisation, so run the binary with ASLR off, a
 # hard time limit, and a cap on how much it can print. gcc 14 does not need the
 # ASLR workaround (verified, 5 runs with ASLR on) but it is free, so it stays.
-timeout 120 setarch "$(uname -m)" -R "$OUT.bin" 2>&1 | head -c 100000
+# The exit status must be the test binary's, not head's (a pipe would hide failures).
+timeout 120 setarch "$(uname -m)" -R "$OUT.bin" > "$OUT.log" 2>&1
+rc=$?
+head -c 100000 "$OUT.log"
+exit $rc

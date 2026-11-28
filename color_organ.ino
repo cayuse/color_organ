@@ -358,17 +358,24 @@ void audioAnalyse(float scaled[dsp::NUM_BANDS]) {
   dsp::prepareFrame(raw, samples, g_dc, g_tables, vReal, vImag);
   FFT.compute(FFTDirection::Forward);
   dsp::magnitudes(vReal, vImag);
+  // Frame interval for the analyser's time constants (a bool, not a magic
+  // timestamp, marks the first frame; the analyser clamps the value itself).
+  static bool     haveLast = false;
+  static uint32_t lastMs = 0;
+  uint32_t dt = haveLast ? (now - lastMs) : 16;
+  lastMs = now;
+  haveLast = true;
   float energy[dsp::NUM_BANDS];
   if (cfg.organBandMode == BANDS_ADAPTIVE) {
     float floorEnergy[dsp::NUM_BANDS];
-    bandtune::update(g_tune, vReal);
+    bandtune::update(g_tune, vReal, dt);
     bandtune::bandEnergies(g_tune, vReal, energy, floorEnergy);
-    dsp::updateBandLevels(g_bands, energy, floorEnergy);
+    dsp::updateBandLevels(g_bands, energy, floorEnergy, dt);
   } else {
     dsp::bandEnergies(vReal, g_tables, energy);
-    dsp::updateBandLevels(g_bands, energy);
+    dsp::updateBandLevels(g_bands, energy, nullptr, dt);
   }
-  dsp::applyAutoGain(g_bands, scaled);
+  dsp::applyAutoGain(g_bands, scaled, dt);
   g_frames++;
 }
 

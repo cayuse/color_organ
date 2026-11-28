@@ -16,11 +16,11 @@
 // ---------------------------------------------------------------- page writer
 class PageWriter : public Print {
 public:
-  void begin() {
+  void begin(const char *contentType = "text/html") {
     _len = 0;
     server.sendHeader("Cache-Control", "no-store");
     server.setContentLength(CONTENT_LENGTH_UNKNOWN);   // chunked transfer
-    server.send(200, "text/html", "");
+    server.send(200, contentType, "");
   }
   size_t write(uint8_t c) override {
     if (_len >= sizeof(_buf)) flushBuf();
@@ -344,8 +344,8 @@ void sendColorOrganPage() {
   pageRadio("bandMode", "adaptive", cfg.organBandMode == BANDS_ADAPTIVE, "Self-tuning (follows the music)");
   pageRadio("bandMode", "fixed", cfg.organBandMode == BANDS_FIXED, "Fixed (80 / 300 / 1000 / 3500 Hz)");
   page.print("<div class='status' id='edges'>&nbsp;</div>");
-  pageHint("Self-tuning listens for about a minute and then splits the music into four equal shares of energy, "
-           "so every band stays busy. The split drifts slowly as the music changes. Fixed is the original "
+  pageHint("Self-tuning splits the last 30 seconds of music into four equal shares of energy, "
+           "so every band stays busy, and follows the music as it changes. Fixed is the original "
            "frequency layout.");
 
   page.printf("<script>var T=%u;", (unsigned)cfg.totalPixels);
@@ -361,9 +361,9 @@ void sendColorOrganPage() {
              "upd();"
              "function pe(){fetch('/status?peek=1').then(function(r){return r.json();}).then(function(j){"
              "var h=j.edges_hz,t='Bands now: '+h.join(' &ndash; ')+' Hz';"
-             "if(j.band_mode=='adaptive'&&j.tune_signal_frames<200)t+=' (listening&hellip;)';"
+             "if(j.band_mode=='adaptive'&&j.tune_signal_s<5)t+=' (listening&hellip;)';"
              "var g='';for(var i=0;i<j.bands.length;i++)g+=(j.bands[i].gated?' muted':' '+Math.round(j.bands[i].out*100)+'%');"
-             "document.getElementById('edges').innerHTML=t+'<br>Levels:'+g;}).catch(function(){});}"
+             "document.getElementById('edges').innerHTML=t+'<br>Levels:'+g+\"<br><a href='/spectrum' style='color:#aaa'>spectrum</a>\";}).catch(function(){});}"
              "pe();setInterval(pe,2000);</script>");
   page.print(BACK_BUTTON);
   page.end();
@@ -650,7 +650,7 @@ void handleStopMapping() {
 
 // ---------------------------------------------------------------- diagnostics
 void handleStatus() {
-  static char json[1700];
+  static char json[1800];
   uint64_t upMs = (uint64_t)(esp_timer_get_time() / 1000LL);
   int n = snprintf(json, sizeof(json),
     "{\"fw\":\"%s\",\"host\":\"%s\",\"uptime_s\":%llu,"
@@ -679,19 +679,19 @@ void handleStatus() {
     float mean, sigma;
     dsp::bandStats(g_bands, b, mean, sigma);
     int m = snprintf(json + n, sizeof(json) - (size_t)n,
-      "%s{\"val\":%.4f,\"mean\":%.4f,\"sigma\":%.4f,\"level\":%.3f,\"out\":%.3f,\"gated\":%s}",
-      b ? "," : "", (double)g_bands.lastVal[b], (double)mean, (double)sigma,
+      "%s{\"val\":%.4f,\"mean\":%.4f,\"sigma\":%.4f,\"floor\":%.4f,\"level\":%.3f,\"out\":%.3f,\"gated\":%s}",
+      b ? "," : "", (double)g_bands.lastVal[b], (double)mean, (double)sigma, (double)g_bands.lastFloor[b],
       (double)g_bands.level[b], (double)g_bands.lastOut[b], g_bands.gated[b] ? "true" : "false");
     n = (m < 0) ? m : n + m;
   }
   if (n >= 0 && n < (int)sizeof(json)) {
     // Band edges in Hz (adaptive mode moves them; fixed mode ignores them).
     int m = snprintf(json + n, sizeof(json) - (size_t)n,
-      "],\"band_mode\":\"%s\",\"edges_hz\":[%.0f,%.0f,%.0f,%.0f,%.0f],\"tune_signal_frames\":%u}",
+      "],\"band_mode\":\"%s\",\"edges_hz\":[%.0f,%.0f,%.0f,%.0f,%.0f],\"tune_signal_s\":%lu}",
       (cfg.organBandMode == BANDS_ADAPTIVE) ? "adaptive" : "fixed",
       (double)bandtune::edgeHz(g_tune.edge[0]), (double)bandtune::edgeHz(g_tune.edge[1]),
       (double)bandtune::edgeHz(g_tune.edge[2]), (double)bandtune::edgeHz(g_tune.edge[3]),
-      (double)bandtune::edgeHz(g_tune.edge[4]), (unsigned)g_tune.signalFrames);
+      (double)bandtune::edgeHz(g_tune.edge[4]), (unsigned long)(g_tune.signalMs / 1000u));
     n = (m < 0) ? m : n + m;
   }
   if (n < 0 || n >= (int)sizeof(json)) {
@@ -701,6 +701,25 @@ void handleStatus() {
   if (!server.hasArg("peek")) g_loopMaxMs = 0;   // worst loop time since the previous (non-peek) /status
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", json);
+}
+
+// The tuner's view of the spectrum, one value per FFT bin (bin k = k x 62.5 Hz):
+// spec = rolling average, floor = noise floor, masked = tilted energy above the
+// floor that the band edges are solved over. Streamed; nothing is built in RAM.
+void handleSpectrum() {
+  page.begin("application/json");
+  page.printf("{\"bin_hz\":%.3f,\"edges\":[", (double)bandtune::edgeHz(1.0f));
+  for (int i = 0; i < bandtune::N_EDGES; ++i) page.printf("%s%.2f", i ? "," : "", (double)g_tune.edge[i]);
+  page.printf("],\"signal_s\":%lu,\"spec\":[", (unsigned long)(g_tune.signalMs / 1000u));
+  for (int k = 0; k < dsp::N_BINS; ++k) page.printf("%s%.5g", k ? "," : "", (double)g_tune.spec[k]);
+  page.print("],\"fast\":[");
+  for (int k = 0; k < dsp::N_BINS; ++k) page.printf("%s%.5g", k ? "," : "", (double)g_tune.fast[k]);
+  page.print("],\"floor\":[");
+  for (int k = 0; k < dsp::N_BINS; ++k) page.printf("%s%.5g", k ? "," : "", (double)g_tune.floor[k]);
+  page.print("],\"masked\":[");
+  for (int k = 0; k < dsp::N_BINS; ++k) page.printf("%s%.5g", k ? "," : "", (double)bandtune::binEnergy(g_tune, k));
+  page.print("]}");
+  page.end();
 }
 
 // ---------------------------------------------------------------- web OTA
@@ -985,6 +1004,7 @@ void setupWebServer() {
   server.on("/singlecolor", handleSingleColor);
   server.on("/randomcolororgan", handleRandomColorOrgan);
   server.on("/status", handleStatus);
+  server.on("/spectrum", handleSpectrum);
 
   // LED mapper API
   server.on("/pulse", handlePulse);

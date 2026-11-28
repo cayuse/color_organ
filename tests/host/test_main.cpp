@@ -524,14 +524,14 @@ struct Analyzer {
     fft.compute(FFTDirection::Forward);
     dsp::magnitudes(re, im);
     if (adaptive) {
-      bandtune::update(tune, re);
+      bandtune::update(tune, re, 16);
       bandtune::bandEnergies(tune, re, energy, floorE);
-      dsp::updateBandLevels(bands, energy, floorE);
+      dsp::updateBandLevels(bands, energy, floorE, 16);
     } else {
       dsp::bandEnergies(re, tables, energy);
-      dsp::updateBandLevels(bands, energy);
+      dsp::updateBandLevels(bands, energy, nullptr, 16);
     }
-    dsp::applyAutoGain(bands, scaled);
+    dsp::applyAutoGain(bands, scaled, 16);
   }
 };
 
@@ -616,6 +616,100 @@ TEST(dsp_band_stats_and_gate_diagnostics) {
   a.bands.reset();
   dsp::bandStats(a.bands, 0, m, sg);  CHECK(m == 0.0f && sg == 0.001f);
   CHECK(!a.bands.gated[0] && a.bands.lastVal[0] == 0.0f && a.bands.lastOut[0] == 0.0f);
+}
+
+TEST(dsp_gate_is_relative_to_the_noise_floor) {
+  // With a floor: a band at hiss level is muted whatever its absolute size,
+  // and a band carrying music 5x above its hiss is live even when that is a
+  // tiny absolute energy (treble across a room). Without a floor: the old
+  // absolute rule.
+  std::mt19937 rng(4);
+  auto jitter = [&]() { return 0.8f + (float)(rng() % 41) / 100.0f; };   // 0.8..1.2
+  const float floors[3] = {1e-5f, 1e-3f, 0.1f};
+  for (float fl : floors) {
+    dsp::BandState s;
+    s.reset();
+    float e[4], f[4] = {fl, fl, fl, fl}, out[4];
+    for (int i = 0; i < 300; ++i) {
+      e[0] = 0.0f;                 // dead
+      e[1] = fl * 1.2f * jitter(); // hiss
+      e[2] = fl * 5.0f * jitter(); // music, steady-ish
+      e[3] = fl * ((i % 8 < 2) ? 12.0f : 3.0f);   // music with beats
+      dsp::updateBandLevels(s, e, f, 16);
+      dsp::applyAutoGain(s, out, 16);
+    }
+    CHECK(s.gated[0] && s.gated[1]);
+    CHECK(!s.gated[2] && !s.gated[3]);
+    CHECK(s.lastOut[0] < 0.01f && s.lastOut[1] < 0.01f);
+    float peak = 0;
+    for (int i = 0; i < 64; ++i) {
+      e[0] = 0.0f; e[1] = fl * 1.2f * jitter(); e[2] = fl * 5.0f * jitter();
+      e[3] = fl * ((i % 8 < 2) ? 12.0f : 3.0f);
+      dsp::updateBandLevels(s, e, f, 16);
+      dsp::applyAutoGain(s, out, 16);
+      if (out[3] > peak) peak = out[3];
+    }
+    CHECK(peak > 0.5f);          // the beats come through
+  }
+  // no floor given: absolute rule, as the fixed-band mode always had
+  dsp::BandState s;
+  s.reset();
+  float e[4] = {0.0f, 0.001f, 0.05f, 1.0f}, out[4];
+  for (int i = 0; i < 300; ++i) { dsp::updateBandLevels(s, e); dsp::applyAutoGain(s, out); }
+  CHECK(s.gated[0] && s.gated[1] && !s.gated[2] && !s.gated[3]);
+  CHECK(s.lastFloor[0] == 0.0f);
+}
+
+TEST(dsp_held_note_keeps_glowing_and_attack_pops) {
+  // A note that starts and is then held: the attack reaches ~1 within a frame
+  // or two, and while the note is held the band keeps glowing at the sustain
+  // level instead of fading to black as the two-second statistics catch up.
+  dsp::BandState s;
+  s.reset();
+  float e[4], f[4] = {0.001f, 0.001f, 0.001f, 0.001f}, out[4];
+  auto frame = [&](float level) { e[0] = e[1] = e[2] = 0.0f; e[3] = level; dsp::updateBandLevels(s, e, f, 16); dsp::applyAutoGain(s, out, 16); return s.level[3]; };
+  for (int i = 0; i < 250; ++i) frame(0.001f);          // 4 s of hiss: history settles, band gated
+  CHECK(s.gated[3]);
+  float peak = 0, minHeld = 1;
+  for (int i = 0; i < 190; ++i) {                        // 3 s held note
+    float l = frame(0.3f);
+    if (i < 10 && l > peak) peak = l;
+    if (i >= 60 && l < minHeld) minHeld = l;
+  }
+  CHECK(peak > 0.9f);                                    // the attack pops
+  CHECK(minHeld > 0.35f && minHeld < 0.7f);              // and it keeps glowing while held
+  // release: after the note stops the band is below 0.1 within ~0.6 s, not instantly
+  int framesAbove = 0;
+  for (int i = 0; i < 60; ++i) { if (frame(0.001f) > 0.1f) ++framesAbove; }
+  CHECK(framesAbove >= 8 && framesAbove <= 45);
+}
+
+TEST(dsp_envelope_timing_is_frame_rate_independent) {
+  // The same hits, fed at 16 ms and at 29 ms frames (62 vs 34 fps): the decay
+  // after a hit and the history length must come out the same in seconds.
+  float halfTime[2] = {0, 0};
+  int histAt2s[2] = {0, 0};
+  const uint32_t dts[2] = {16, 29};
+  for (int r = 0; r < 2; ++r) {
+    dsp::BandState s;
+    s.reset();
+    float e[4], f[4] = {0.001f, 0.001f, 0.001f, 0.001f}, out[4];
+    uint32_t t = 0;
+    for (; t < 4000; t += dts[r]) { e[0] = e[1] = e[2] = e[3] = 0.001f; dsp::updateBandLevels(s, e, f, dts[r]); }
+    s.reset();
+    for (t = 0; t < 2000; t += dts[r]) { e[0] = e[1] = e[2] = e[3] = 0.001f; dsp::updateBandLevels(s, e, f, dts[r]); }
+    histAt2s[r] = s.histCount[0];
+    for (; t < 6000; t += dts[r]) { e[0] = e[1] = e[2] = e[3] = 0.001f; dsp::updateBandLevels(s, e, f, dts[r]); }
+    // one 100 ms hit, then measure how long the level stays above half its peak
+    float pk = 0; uint32_t t0 = t, tHalf = 0;
+    for (; t < t0 + 100; t += dts[r]) { e[3] = 0.5f; dsp::updateBandLevels(s, e, f, dts[r]); dsp::applyAutoGain(s, out, dts[r]); if (s.level[3] > pk) pk = s.level[3]; }
+    for (; t < t0 + 3000; t += dts[r]) { e[3] = 0.001f; dsp::updateBandLevels(s, e, f, dts[r]); if (s.level[3] < 0.5f * pk) { tHalf = t - t0; break; } }
+    halfTime[r] = (float)tHalf;
+    CHECK(pk > 0.8f);
+  }
+  CHECK(histAt2s[0] >= 120 && histAt2s[0] <= 128 && histAt2s[1] >= 120 && histAt2s[1] <= 128);
+  CHECK(halfTime[0] > 150.0f && halfTime[0] < 500.0f);
+  CHECK(fabsf(halfTime[0] - halfTime[1]) < 60.0f);
 }
 
 TEST(dsp_outputs_always_in_range_under_random_audio) {
@@ -710,14 +804,21 @@ TEST(bandtune_enforce_makes_any_edges_legal) {
   CHECK(memcmp(d, bandtune::DEFAULT_EDGE, sizeof(d)) == 0);   // legal input is untouched
 }
 
+// Rayleigh-distributed magnitude: what FFT bins of random noise look like.
+static float rayleigh(std::mt19937 &rng, float sigma) {
+  std::normal_distribution<float> n(0.0f, sigma);
+  float a = n(rng), b = n(rng);
+  return sqrtf(a * a + b * b);
+}
+
 TEST(bandtune_flat_spectrum_splits_by_tilted_quantiles) {
   bandtune::State s;
   s.reset();
   float mag[dsp::N_BINS];
-  // flat spectrum, flickering so the floor sits below it and the frames count as signal
-  for (int f = 0; f < 30000; ++f) { fillBins(mag, (f & 1) ? 1.0f : 0.1f); bandtune::update(s, mag); }
+  // flat spectrum in 1.6 s bursts with quiet gaps (so the floor is learned below it)
+  for (int f = 0; f < 60000; ++f) { fillBins(mag, ((f / 100) & 1) ? 1.0f : 0.02f); bandtune::update(s, mag, 16); }
   CHECK(bandtune::edgesValid(s.edge));
-  // brute-force expectation in double: floor = 0.1, average ~0.55, weight k^0.5
+  // brute-force expectation in double: masked energy is uniform, weight k^0.5
   double x[dsp::N_BINS], total = 0;
   x[0] = 0;
   for (int k = 1; k < dsp::N_BINS; ++k) { x[k] = sqrt((double)k); total += x[k]; }
@@ -726,50 +827,81 @@ TEST(bandtune_flat_spectrum_splits_by_tilted_quantiles) {
     int k = 1;
     while (k < dsp::N_BINS && cum + x[k] < want) { cum += x[k]; ++k; }
     double expect = (k >= dsp::N_BINS) ? bandtune::HIGH_EDGE : k + (want - cum) / x[k];
-    if (expect < bandtune::LOW_EDGE) expect = bandtune::LOW_EDGE;
+    if (i == 0) expect = bandtune::LOW_EDGE;      // pinned
     CHECK(fabs(s.edge[i] - expect) < 1.0);   // within one bin after settling
   }
-  // all five edges really moved off their defaults
   int moved = 0;
-  for (int i = 0; i < bandtune::N_EDGES; ++i) if (fabsf(s.edge[i] - bandtune::DEFAULT_EDGE[i]) > 0.5f) ++moved;
-  CHECK(moved >= 4);
+  for (int i = 1; i < bandtune::N_EDGES; ++i) if (fabsf(s.edge[i] - bandtune::DEFAULT_EDGE[i]) > 0.5f) ++moved;
+  CHECK(moved >= 3);
+  CHECK(s.edge[0] == bandtune::LOW_EDGE);
 }
 
-TEST(bandtune_follows_the_music_and_subtracts_the_floor) {
+TEST(bandtune_noise_alone_never_counts_as_music) {
+  // Mic hiss on every bin for a minute: no signal, edges exactly where they started.
+  bandtune::State s;
+  s.reset();
+  std::mt19937 rng(8);
+  float mag[dsp::N_BINS];
+  for (int f = 0; f < 3750; ++f) {
+    for (int k = 0; k < dsp::N_BINS; ++k) mag[k] = rayleigh(rng, 0.01f);
+    CHECK(!bandtune::update(s, mag, 16));
+  }
+  CHECK(s.signalMs == 0);
+  CHECK(memcmp(s.edge, bandtune::DEFAULT_EDGE, sizeof(s.edge)) == 0);
+  // and the learned floor is close to the noise mean (1.25 sigma), not far below it
+  float meanFloor = 0;
+  for (int k = 1; k < dsp::N_BINS; ++k) meanFloor += s.floor[k];
+  meanFloor /= (float)(dsp::N_BINS - 1);
+  CHECK(meanFloor > 0.007f && meanFloor < 0.0125f);
+}
+
+TEST(bandtune_follows_the_music_and_ignores_the_hiss) {
   bandtune::State s;
   s.reset();
   float mag[dsp::N_BINS];
   std::mt19937 rng(11);
+  int frame = 0;
+  // Music in bins lo..hi over hiss everywhere; beats (random level, sometimes
+  // nothing) and a 3 s pause every 30 s like a gap between songs.
   auto play = [&](int lo, int hi, int frames) {
-    for (int f = 0; f < frames; ++f) {
-      fillBins(mag, 0.01f);                              // constant mic noise everywhere
-      for (int k = lo; k <= hi; ++k) mag[k] = 0.2f + (float)(rng() % 100) / 100.0f;   // music, fluctuating
-      bandtune::update(s, mag);
+    for (int f = 0; f < frames; ++f, ++frame) {
+      const bool pause = (frame % 1875) < 188;
+      for (int k = 0; k < dsp::N_BINS; ++k) mag[k] = rayleigh(rng, 0.01f);
+      if (!pause) {
+        const float beat = ((rng() % 10) == 0) ? 0.0f : (float)(rng() % 100) / 100.0f;
+        for (int k = lo; k <= hi; ++k) mag[k] += beat * (0.5f + (float)(rng() % 100) / 100.0f);
+      }
+      bandtune::update(s, mag, 16);
       CHECK(bandtune::edgesValid(s.edge));
     }
   };
-  play(2, 20, 20000);
+  play(2, 20, 7500);                                   // 2 minutes
   float low[bandtune::N_EDGES];
   memcpy(low, s.edge, sizeof(low));
-  // every edge lies inside the region that carries music, not in the noise
-  CHECK(low[0] >= 1.5f && low[0] < 6.0f);
-  CHECK(low[bandtune::N_EDGES - 1] > 17.0f && low[bandtune::N_EDGES - 1] <= 21.5f);
-  play(30, 100, 40000);
-  for (int i = 0; i < bandtune::N_EDGES; ++i) CHECK(s.edge[i] > low[i] + 5.0f);   // all moved up
-  CHECK(s.edge[0] >= 28.0f && s.edge[bandtune::N_EDGES - 1] <= 101.5f);
-  // Silence (noise only) freezes the edges exactly.
+  CHECK(low[0] == bandtune::LOW_EDGE);                 // bottom edge pinned: bass is never lost
+  CHECK(low[1] > 2.0f && low[1] < 12.0f);              // the rest inside the music
+  CHECK(low[bandtune::N_EDGES - 1] > 17.0f && low[bandtune::N_EDGES - 1] <= 21.5f);   // top edge too: hiss above it ignored
+  play(30, 100, 7500);
+  for (int i = 1; i < bandtune::N_EDGES; ++i) CHECK(s.edge[i] > low[i] + 5.0f);   // all moved up
+  CHECK(s.edge[0] == bandtune::LOW_EDGE && s.edge[1] >= 28.0f && s.edge[bandtune::N_EDGES - 1] <= 101.5f);
+  // Hiss only: edges freeze exactly.
   float frozen[bandtune::N_EDGES];
   memcpy(frozen, s.edge, sizeof(frozen));
-  for (int f = 0; f < 20000; ++f) { fillBins(mag, 0.01f); CHECK(!bandtune::update(s, mag)); }
+  for (int f = 0; f < 3750; ++f) {
+    for (int k = 0; k < dsp::N_BINS; ++k) mag[k] = rayleigh(rng, 0.01f);
+    CHECK(!bandtune::update(s, mag, 16));
+  }
   CHECK(memcmp(frozen, s.edge, sizeof(frozen)) == 0);
-  // The band energies see the music above the noise, and the floor estimate is the noise.
+  // Band energies see the music above the hiss; floor energies are hiss-sized.
   float e[4], fl[4];
   fillBins(mag, 0.01f);
   for (int k = 30; k <= 100; ++k) mag[k] = 0.5f;
   bandtune::bandEnergies(s, mag, e, fl);
-  for (int b = 0; b < 4; ++b) { CHECK(e[b] > 0.3f); CHECK(fl[b] >= 0.0f && fl[b] < 0.05f); }
-  float hz0 = bandtune::edgeHz(s.edge[0]);
-  CHECK(hz0 > 1700.0f && hz0 < 2200.0f);   // 2% of the energy into bins 30..100, i.e. bin ~32
+  CHECK(e[0] > 0.05f);                                 // band 0 reaches down to 62 Hz, mostly hiss here
+  for (int b = 1; b < 4; ++b) CHECK(e[b] > 0.3f);
+  for (int b = 0; b < 4; ++b) CHECK(fl[b] >= 0.0f && fl[b] < 0.05f);
+  float hz1 = bandtune::edgeHz(s.edge[1]);
+  CHECK(hz1 > 2900.0f && hz1 < 3600.0f);               // 25% of the tilted energy into bins 30..100: bin ~52
 }
 
 TEST(bandtune_energies_match_edges_and_are_bounded) {
@@ -801,13 +933,13 @@ TEST(bandtune_energies_match_edges_and_are_bounded) {
         default: mag[k] = (float)(rng() % 1000) / 10.0f; break;
       }
     }
-    if (f == 7000) { s.spec[5] = NAN; s.floor[9] = -INFINITY; s.edge[2] = NAN; s.signalFrames = 0xFFFF; }
-    bandtune::update(s, mag);
+    if (f == 7000) { s.spec[5] = NAN; s.floor[9] = -INFINITY; s.fast[3] = INFINITY; s.edge[2] = NAN; s.signalMs = 0xFFFFFFF0u; s.sinceSolveMs = 0xFFFFFFF0u; }
+    bandtune::update(s, mag, (f % 3 == 0) ? 0u : ((f % 3 == 1) ? 16u : 100000u));   // bad intervals too
     bandtune::bandEnergies(s, mag, e, fl);
     CHECK(bandtune::edgesValid(s.edge));
     for (int b = 0; b < 4; ++b) CHECK(std::isfinite(e[b]) && e[b] >= 0.0f && std::isfinite(fl[b]) && fl[b] >= 0.0f);
   }
-  for (int k = 0; k < dsp::N_BINS; ++k) CHECK(std::isfinite(s.spec[k]) && std::isfinite(s.floor[k]) && s.floor[k] >= 0.0f);
+  for (int k = 0; k < dsp::N_BINS; ++k) CHECK(std::isfinite(s.spec[k]) && std::isfinite(s.floor[k]) && s.floor[k] >= 0.0f && std::isfinite(s.fast[k]));
 }
 
 TEST(bandtune_long_run_stays_bounded) {
@@ -819,11 +951,11 @@ TEST(bandtune_long_run_stays_bounded) {
   for (int f = 0; f < 700000; ++f) {
     float loud = (f % 4000 < 2000) ? 1.0f : 0.05f;      // songs and pauses
     for (int k = 0; k < dsp::N_BINS; ++k) mag[k] = loud * (float)(rng() % 1000) / (1000.0f * sqrtf((float)(k + 1)));
-    bandtune::update(s, mag);
+    bandtune::update(s, mag, 16 + (f & 15));   // 16..31 ms, like a jittery loop
     if ((f & 1023) == 0) CHECK(bandtune::edgesValid(s.edge));
   }
   CHECK(bandtune::edgesValid(s.edge));
-  for (int k = 0; k < dsp::N_BINS; ++k) CHECK(std::isfinite(s.spec[k]) && std::isfinite(s.floor[k]));
+  for (int k = 0; k < dsp::N_BINS; ++k) CHECK(std::isfinite(s.spec[k]) && std::isfinite(s.floor[k]) && std::isfinite(s.fast[k]));
 }
 
 TEST(dsp_adaptive_bands_separate_real_tones) {
@@ -842,8 +974,9 @@ TEST(dsp_adaptive_bands_separate_real_tones) {
     CHECK(bandtune::edgesValid(a.tune.edge));
   }
   int moved = 0;
-  for (int i = 0; i < bandtune::N_EDGES; ++i) if (fabsf(a.tune.edge[i] - bandtune::DEFAULT_EDGE[i]) > 0.5f) ++moved;
-  CHECK(moved >= 3);
+  for (int i = 1; i < bandtune::N_EDGES; ++i) if (fabsf(a.tune.edge[i] - bandtune::DEFAULT_EDGE[i]) > 0.5f) ++moved;
+  CHECK(moved >= 2);
+  CHECK(a.tune.edge[0] == bandtune::LOW_EDGE);
   for (int b = 0; b < 4; ++b) {
     float hz = bandtune::edgeHz(0.5f * (a.tune.edge[b] + a.tune.edge[b + 1]));
     float en[4], sc[4];
