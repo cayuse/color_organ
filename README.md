@@ -48,18 +48,53 @@ bass-heavy vs. bright tracks with no manual tuning.
 - Settings **persisted to EEPROM**
 - **OTA updates** — both Arduino IDE and an in-browser web uploader
 - LED-mapping hooks for a companion 3D LED-mapping project
+- **Built to stay up**: loop watchdog, self-recovering mic driver, non-blocking
+  WiFi, crash-loop safe mode, and a health report at `/status`
 
 ## Build & flash
 
-1. Arduino IDE with **ESP32 board support** (board: *ESP32C3 Dev Module*)
+1. Arduino IDE 2.x (or `arduino-cli`) with **ESP32 board support 4.0.0**
+   (board: *ESP32C3 Dev Module*, default 4MB partition scheme)
 2. Libraries: **Adafruit NeoPixel**, **arduinoFFT**
 3. Copy `secrets.h.example` → `secrets.h` and set your WiFi + OTA credentials
    (`secrets.h` is gitignored)
-4. Set `totalPixelCount` to match your strip (or change it later in the web UI)
-5. Compile & upload
+4. `pwsh tools\build.ps1` — runs the host tests (WSL + g++), compiles, and checks
+   the image fits the OTA slot. Or just compile & upload from the IDE.
+5. Flash over USB, from the IDE's network port, or by uploading
+   `build\v2\color_organ.ino.bin` at `http://<device>/update`
+   (user `admin`, password = `OTA_PASSWORD`). Set the pixel count in the web UI.
 
-Band centers/widths, colors, and all smoothing constants are tunable near the
-top of the sketch and documented inline.
+## Source layout
+
+| File | What it holds |
+|---|---|
+| `color_organ.ino` | hardware glue: strip, I2S mic, WiFi/OTA, mode state machine, `setup`/`loop` |
+| `web_ui.h` | web pages and HTTP handlers |
+| `dsp.h` | audio analysis (band centers/widths and smoothing constants are at the top) |
+| `layout.h`, `cycler.h`, `colorutil.h` | LED layout, cycler animations, colour math |
+| `settings.h` | persisted settings and their flash layout |
+| `config.h`, `timeutil.h` | pins/limits/timing, wrap-safe timers and debounce |
+| `tests/` | PC-side test suite for everything above except the first two |
+| `docs/` | [audit of v1](docs/AUDIT.md) and the [rules for changing the firmware](docs/FIRMWARE_RULES.md) |
+
+## Health check
+
+`http://<device>/status` returns JSON: uptime, last reset reason, the number of
+abnormal resets (crash, watchdog, brownout) since power-on, free heap and stack
+low-water marks, WiFi drops, mic read errors. On a healthy device `abnormal_resets` stays 0.
+
+## Updating the bootloader over the air
+
+Only needed after an ESP32 core upgrade, and only if you want the bootloader to
+match. There is no second copy: power loss during the ~0.3 s write means a USB
+reflash. The firmware checks the image, writes it, reads it back and verifies it
+before rebooting.
+
+```
+curl -u admin:<OTA_PASSWORD> -F "file=@build/v2/color_organ.ino.bootloader.bin" \n  "http://<device>/update-bootloader?confirm=FLASH-BOOTLOADER&size=<bytes>&crc=<crc32 hex>"
+```
+
+`GET /bootloader-info?len=<bytes>` returns the CRC32 of what is in flash now.
 
 ## Lineage & credit
 

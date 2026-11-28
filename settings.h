@@ -1,0 +1,216 @@
+// settings.h - persistent settings: one struct + a byte-exact (de)serializer.
+// Pure C++ / host-testable.
+//
+// The byte layout is the one the v1 firmware wrote, so upgrading keeps every
+// saved setting. RULES for changing it:
+//   * never move or reuse an existing offset;
+//   * new fields go at the next free offset (>= SETTINGS_IMAGE_SIZE grows);
+//   * every field is range-checked on load and falls back to its default,
+//     so garbage or a blob from an older layout can never produce an
+//     out-of-range value in RAM.
+#pragma once
+#include <stdint.h>
+#include <string.h>
+#include "config.h"
+#include "cycler.h"
+#include "dsp.h"
+
+#define SETTINGS_MAGIC        0xABCEu
+#define SETTINGS_IMAGE_SIZE   64      // bytes of the EEPROM image this file owns
+#define EEPROM_SIZE           512     // size of the NVS blob (unchanged from v1)
+
+// Offsets inside the image. Gaps are legacy bytes that are preserved untouched.
+enum : uint8_t {
+  SO_MAGIC          = 0,   // u16 LE
+  SO_MODE           = 2,
+  SO_BRIGHTNESS     = 3,
+  SO_COLOR_ORDER    = 4,
+  SO_BAND_COLORS    = 5,   // 4 x RGB
+  SO_ORGAN          = 17,  // ppc, repeats, colorMode, visualMode, motionMode
+  SO_CYCLER         = 22,  // speed, (legacy), pixels u16, style, density, dir,
+                           // numColors, pixelsPerSeg, 5 x RGB (31..45), blend (46)
+  SO_SINGLE         = 48,  // r, g, b, (legacy), pixels u16
+  SO_RANDOM_LEGACY  = 54,  // u16, unused
+  SO_CHASE          = 56,  // speed, r, g, b, pixels u16
+  SO_TOTAL_PIXELS   = 62   // u16 LE
+};
+
+enum : uint8_t { COLOR_ORDER_GRB = 0, COLOR_ORDER_RGB = 1 };
+enum : uint8_t { COLOR_MIRRORED = 0, COLOR_CONTINUOUS = 1 };
+enum : uint8_t { VISUAL_DIMMING = 0, VISUAL_VU = 1 };
+enum : uint8_t { MOTION_FORWARD = 0, MOTION_MIRRORED = 1 };
+
+struct Settings {
+  uint8_t  mode;                 // Mode to run (and to restore at boot)
+  uint8_t  brightness;           // global 0..255
+  uint8_t  colorOrder;           // COLOR_ORDER_*
+  uint16_t totalPixels;          // 1..MAX_PIXELS
+  uint8_t  bandColor[dsp::NUM_BANDS][3];
+
+  uint8_t  organPixelsPerChannel;  // 1..60
+  uint8_t  organRepeats;           // 1..10
+  uint8_t  organColorMode;         // COLOR_*
+  uint8_t  organVisualMode;        // VISUAL_*
+  uint8_t  organMotionMode;        // MOTION_*
+
+  uint8_t  cyclerSpeed;            // 25..150 ms per step
+  uint16_t cyclerPixels;           // stored for compatibility; cycler uses the whole strip
+  uint8_t  cyclerStyle;            // 0..4
+  uint8_t  cyclerDensity;          // 10..200
+  int8_t   cyclerDirection;        // +1 / -1
+  uint8_t  gradientNumColors;      // 2..5
+  uint8_t  gradientPixelsPerSegment;  // 0..20 (stored, currently unused)
+  uint8_t  gradientColors[CYCLER_MAX_GRADIENT_COLORS][3];
+  uint8_t  gradientBlendMode;      // GRADIENT_BLEND_*
+
+  uint8_t  singleColor[3];
+  uint16_t singlePixels;           // stored for compatibility
+
+  uint8_t  chaseSpeed;             // 25..150 ms
+  uint8_t  chaseColor[3];
+  uint16_t chasePixels;            // stored for compatibility
+};
+
+static const uint8_t BAND_COLOR_DEFAULT[dsp::NUM_BANDS][3] = {
+  {255, 0, 0}, {96, 255, 64}, {0, 0, 255}, {136, 25, 245}
+};
+
+static inline void settingsDefaults(Settings &s) {
+  memset(&s, 0, sizeof(s));
+  s.mode = MODE_OFF;
+  s.brightness = 255;
+  s.colorOrder = COLOR_ORDER_GRB;
+  s.totalPixels = DEFAULT_PIXELS;
+  memcpy(s.bandColor, BAND_COLOR_DEFAULT, sizeof(s.bandColor));
+  s.organPixelsPerChannel = 15;
+  s.organRepeats = 2;
+  s.organColorMode = COLOR_MIRRORED;
+  s.organVisualMode = VISUAL_DIMMING;
+  s.organMotionMode = MOTION_MIRRORED;
+  s.cyclerSpeed = 50;
+  s.cyclerPixels = DEFAULT_PIXELS;
+  s.cyclerStyle = 0;
+  s.cyclerDensity = 80;
+  s.cyclerDirection = 1;
+  s.gradientNumColors = 2;
+  s.gradientPixelsPerSegment = 8;
+  static const uint8_t grad[CYCLER_MAX_GRADIENT_COLORS][3] = {
+    {0, 0, 128}, {0, 200, 200}, {255, 0, 0}, {0, 255, 0}, {255, 0, 255}
+  };
+  memcpy(s.gradientColors, grad, sizeof(s.gradientColors));
+  s.gradientBlendMode = GRADIENT_BLEND_HSV;
+  s.singleColor[0] = 255; s.singleColor[1] = 0; s.singleColor[2] = 0;
+  s.singlePixels = DEFAULT_PIXELS;
+  s.chaseSpeed = 50;
+  s.chaseColor[0] = 0; s.chaseColor[1] = 255; s.chaseColor[2] = 0;
+  s.chasePixels = 10;
+}
+
+static inline uint16_t rdU16(const uint8_t *p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+static inline void wrU16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v & 0xFF); p[1] = (uint8_t)(v >> 8); }
+
+// Force every field into its legal range. Safe to call on any bit pattern.
+static inline void settingsSanitize(Settings &s) {
+  Settings d;
+  settingsDefaults(d);
+  if (s.mode >= MODE_COUNT) s.mode = d.mode;
+  if (s.colorOrder > COLOR_ORDER_RGB) s.colorOrder = d.colorOrder;
+  if (s.totalPixels < 1 || s.totalPixels > MAX_PIXELS) s.totalPixels = d.totalPixels;
+  if (s.organPixelsPerChannel < 1 || s.organPixelsPerChannel > 60) s.organPixelsPerChannel = d.organPixelsPerChannel;
+  if (s.organRepeats < 1 || s.organRepeats > 10) s.organRepeats = d.organRepeats;
+  if (s.organColorMode > COLOR_CONTINUOUS) s.organColorMode = d.organColorMode;
+  if (s.organVisualMode > VISUAL_VU) s.organVisualMode = d.organVisualMode;
+  if (s.organMotionMode > MOTION_MIRRORED) s.organMotionMode = d.organMotionMode;
+  if (s.cyclerSpeed < 25 || s.cyclerSpeed > 150) s.cyclerSpeed = d.cyclerSpeed;
+  if (s.cyclerPixels < 1 || s.cyclerPixels > MAX_PIXELS) s.cyclerPixels = d.cyclerPixels;
+  if (s.cyclerStyle > 4) s.cyclerStyle = d.cyclerStyle;
+  if (s.cyclerDensity < 10 || s.cyclerDensity > 200) s.cyclerDensity = d.cyclerDensity;
+  if (s.cyclerDirection != 1 && s.cyclerDirection != -1) s.cyclerDirection = d.cyclerDirection;
+  if (s.gradientNumColors < 2 || s.gradientNumColors > CYCLER_MAX_GRADIENT_COLORS) s.gradientNumColors = d.gradientNumColors;
+  if (s.gradientPixelsPerSegment > 20) s.gradientPixelsPerSegment = d.gradientPixelsPerSegment;
+  if (s.gradientBlendMode > GRADIENT_BLEND_RGB) s.gradientBlendMode = d.gradientBlendMode;
+  if (s.singlePixels < 1 || s.singlePixels > MAX_PIXELS) s.singlePixels = d.singlePixels;
+  if (s.chaseSpeed < 25 || s.chaseSpeed > 150) s.chaseSpeed = d.chaseSpeed;
+  if (s.chasePixels < 1 || s.chasePixels > MAX_PIXELS) s.chasePixels = d.chasePixels;
+}
+
+// Decode an image. Returns false (and leaves defaults in `s`) if the image has
+// never been written. `img` must hold SETTINGS_IMAGE_SIZE bytes.
+static inline bool settingsDecode(const uint8_t *img, Settings &s) {
+  settingsDefaults(s);
+  if (rdU16(img + SO_MAGIC) != SETTINGS_MAGIC) return false;
+
+  s.mode = img[SO_MODE];
+  s.brightness = img[SO_BRIGHTNESS];
+  s.colorOrder = img[SO_COLOR_ORDER];
+  s.totalPixels = rdU16(img + SO_TOTAL_PIXELS);
+  memcpy(s.bandColor, img + SO_BAND_COLORS, sizeof(s.bandColor));
+
+  s.organPixelsPerChannel = img[SO_ORGAN + 0];
+  s.organRepeats = img[SO_ORGAN + 1];
+  s.organColorMode = img[SO_ORGAN + 2];
+  s.organVisualMode = img[SO_ORGAN + 3];
+  s.organMotionMode = img[SO_ORGAN + 4];
+
+  s.cyclerSpeed = img[SO_CYCLER + 0];
+  s.cyclerPixels = rdU16(img + SO_CYCLER + 2);
+  s.cyclerStyle = img[SO_CYCLER + 4];
+  s.cyclerDensity = img[SO_CYCLER + 5];
+  s.cyclerDirection = (int8_t)img[SO_CYCLER + 6];
+  s.gradientNumColors = img[SO_CYCLER + 7];
+  s.gradientPixelsPerSegment = img[SO_CYCLER + 8];
+  memcpy(s.gradientColors, img + SO_CYCLER + 9, sizeof(s.gradientColors));
+  s.gradientBlendMode = img[SO_CYCLER + 24];
+
+  memcpy(s.singleColor, img + SO_SINGLE, 3);
+  s.singlePixels = rdU16(img + SO_SINGLE + 4);
+
+  s.chaseSpeed = img[SO_CHASE + 0];
+  memcpy(s.chaseColor, img + SO_CHASE + 1, 3);
+  s.chasePixels = rdU16(img + SO_CHASE + 4);
+
+  settingsSanitize(s);
+  return true;
+}
+
+// Encode into an existing image; bytes this file does not own are left alone.
+static inline void settingsEncode(const Settings &s, uint8_t *img) {
+  wrU16(img + SO_MAGIC, SETTINGS_MAGIC);
+  img[SO_MODE] = s.mode;
+  img[SO_BRIGHTNESS] = s.brightness;
+  img[SO_COLOR_ORDER] = s.colorOrder;
+  wrU16(img + SO_TOTAL_PIXELS, s.totalPixels);
+  memcpy(img + SO_BAND_COLORS, s.bandColor, sizeof(s.bandColor));
+
+  img[SO_ORGAN + 0] = s.organPixelsPerChannel;
+  img[SO_ORGAN + 1] = s.organRepeats;
+  img[SO_ORGAN + 2] = s.organColorMode;
+  img[SO_ORGAN + 3] = s.organVisualMode;
+  img[SO_ORGAN + 4] = s.organMotionMode;
+
+  img[SO_CYCLER + 0] = s.cyclerSpeed;
+  wrU16(img + SO_CYCLER + 2, s.cyclerPixels);
+  img[SO_CYCLER + 4] = s.cyclerStyle;
+  img[SO_CYCLER + 5] = s.cyclerDensity;
+  img[SO_CYCLER + 6] = (uint8_t)s.cyclerDirection;
+  img[SO_CYCLER + 7] = s.gradientNumColors;
+  img[SO_CYCLER + 8] = s.gradientPixelsPerSegment;
+  memcpy(img + SO_CYCLER + 9, s.gradientColors, sizeof(s.gradientColors));
+  img[SO_CYCLER + 24] = s.gradientBlendMode;
+
+  memcpy(img + SO_SINGLE, s.singleColor, 3);
+  wrU16(img + SO_SINGLE + 4, s.singlePixels);
+
+  img[SO_CHASE + 0] = s.chaseSpeed;
+  memcpy(img + SO_CHASE + 1, s.chaseColor, 3);
+  wrU16(img + SO_CHASE + 4, s.chasePixels);
+}
+
+// Compile-time proof that the fields fit and do not overlap the next field.
+static_assert(SO_BAND_COLORS + sizeof(((Settings *)0)->bandColor) == SO_ORGAN, "band colours overlap organ config");
+static_assert(SO_ORGAN + 5 == SO_CYCLER, "organ config overlaps cycler config");
+static_assert(SO_CYCLER + 9 + sizeof(((Settings *)0)->gradientColors) == SO_CYCLER + 24, "gradient colours overlap blend mode");
+static_assert(SO_CYCLER + 25 <= SO_SINGLE, "cycler config overlaps single colour");
+static_assert(SO_SINGLE + 6 == SO_RANDOM_LEGACY, "single colour overlaps legacy field");
+static_assert(SO_CHASE + 6 == SO_TOTAL_PIXELS, "chase config overlaps pixel count");
+static_assert(SO_TOTAL_PIXELS + 2 == SETTINGS_IMAGE_SIZE, "image size mismatch");
