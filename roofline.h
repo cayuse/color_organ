@@ -22,6 +22,10 @@
 // pulse on the flash, sequential's bright block repaints as it passes, and
 // each wave crest carries its own colour (a bulb changes in the trough, which
 // then dips to black).
+// "Reshuffle" follows the same rule: a scattered bulb is re-rolled (always to
+// a different colour) only while it is dark, in its wave trough, on the pulse
+// flash, or as sequential's bright block arrives. Breathe dips to black too
+// when colours change with it. Only steady keeps reshuffle's own clock.
 //
 // A "show" is a built-in list of such picks (using the user's palette) that is
 // rotated through every dwell interval.
@@ -48,6 +52,7 @@ constexpr int      MAX_COLORS = 5;
 constexpr uint32_t DT_MAX_MS  = 100;
 constexpr int      MAX_FLAKES = 8;
 constexpr int      MAX_COPIES = 16;
+constexpr uint8_t  PICK_ROLLED = 0x80;   // State::pick flag: already re-rolled during this dark spell
 constexpr int      LAP_MOD    = 60;      // a multiple of every palette size 1..MAX_COLORS
 
 enum Source : uint8_t       { SRC_SINGLE, SRC_BLOCKS, SRC_SCATTERED, SRC_GRADIENT, SRC_MIRRORED, SRC_RAINBOW, SRC_COUNT };
@@ -96,7 +101,7 @@ static inline void sanitize(Config &c) {
 struct State {
   uint8_t  sine[256];                // 0..255, filled once
   uint8_t  ov[MAX_PIXELS];           // per-bulb overlay state (phase, countdown, flicker level)
-  uint8_t  pick[MAX_PIXELS];         // scattered: palette index per bulb
+  uint8_t  pick[MAX_PIXELS];         // scattered: palette index per bulb (low 7 bits) + PICK_ROLLED
   uint32_t rng;
   uint32_t phase32;                  // brightness motion clock, Q16.16 cycles (top 16 bits = phase)
   uint32_t phase2_32;                // colour motion clock (drift / breathe)
@@ -124,6 +129,11 @@ struct State {
     x ^= x << 13; x ^= x >> 17; x ^= x << 5;
     rng = x;
     return x;
+  }
+  // Give scattered bulb i a different palette colour (of nc). i must be in range.
+  void reroll(int i, int nc) {
+    if (nc < 2) return;
+    pick[i] = (uint8_t)(((int)(pick[i] & 0x7F) % nc + 1 + (int)(random() % (uint32_t)(nc - 1))) % nc);
   }
   void resetAnimation() {
     phase = 0; phase2 = 0; phase32 = 0; phase2_32 = 0;
@@ -215,6 +225,8 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
   uint8_t pal[MAX_COLORS][3];
   memcpy(pal, c.color, sizeof(pal));
   const bool synced = (c.colorMotion == CM_STEP) && stepSynced(c.brightMotion);
+  const bool rollSynced = (c.colorMotion == CM_RESHUFFLE) && stepSynced(c.brightMotion);
+  const bool hideChange = synced || rollSynced;       // wave and breathe dip to black to cover the change
   if (s.lap >= LAP_MOD) s.lap = 0;
   if (c.colorMotion == CM_STEP && !synced) {
     s.stepMs += dt;
@@ -241,13 +253,13 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
       const int k2 = (k + 1) % nc;
       for (int ch = 0; ch < 3; ++ch) pal[k][ch] = lerp8(c.color[k][ch], c.color[k2][ch], t);
     }
-  } else if (c.colorMotion == CM_RESHUFFLE) {
+  } else if (c.colorMotion == CM_RESHUFFLE && !rollSynced) {
     s.reshuffleMs += dt;
     const uint32_t period = speedMs(c.speed, 4000) / (uint32_t)n + 1u;   // whole string re-rolled per period
     int guard = 64;
     while (s.reshuffleMs >= period && guard-- > 0) {
       s.reshuffleMs -= period;
-      s.pick[s.random() % (uint32_t)n] = (uint8_t)(s.random() % (uint32_t)nc);
+      s.reroll((int)(s.random() % (uint32_t)n), nc);
     }
     if (s.reshuffleMs >= period) s.reshuffleMs = 0;
   }
@@ -303,7 +315,11 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
   } else {
     s.stacked = 0; s.flyPos = 0;
   }
-  const uint8_t globalBreathe = (uint8_t)(40 + ((uint16_t)s.sine[s.phase >> 8] * 215u) / 255u);
+  const uint8_t globalBreathe = hideChange ? s.sine[s.phase >> 8] : (uint8_t)(40 + ((uint16_t)s.sine[s.phase >> 8] * 215u) / 255u);
+  // reshuffle in step with the motion: what happened this frame
+  const int waveAdvance = (int)(((s.phase >> 8) - (prevPhase >> 8)) & 255u);   // sine-table steps the wave moved
+  const bool pulseStarted = (c.brightMotion == BM_PULSE) && (s.phase < prevPhase);
+  const int prevActiveUnit = (int)(((uint32_t)prevPhase * (uint32_t)segUnits) >> 16);
   const bool pulseOn = (s.phase < 6554);                                       // first 10 % of the cycle
   // palette rotation shared by the whole string; the per-traveller motions refine it per pixel
   int rotBase = 0;
@@ -355,6 +371,19 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
     const int pl = (p + pad) % seg;                                          // position inside its copy
     uint8_t r = 0, g = 0, b = 0;
 
+    // reshuffle: re-roll this bulb where the motion covers it (bulbs that are dark are re-rolled further down)
+    if (rollSynced) {
+      bool roll = pulseStarted;
+      if (c.brightMotion == BM_WAVE) {
+        const int waveLen = (2 * unit * nc < 8) ? 8 : 2 * unit * nc;
+        const int idx = ((p * 256) / waveLen + (int)(s.phase >> 8)) & 255;
+        roll = ((idx - 192) & 255) < waveAdvance;                              // its trough (sine index 192) passed this frame
+      } else if (c.brightMotion == BM_SEQUENTIAL) {
+        roll = (activeUnit != prevActiveUnit) && ((p / unit) % segUnits == activeUnit);   // the bright block just arrived
+      }
+      if (roll) s.reroll(i, nc);
+    }
+
     // palette rotation for this bulb: which traveller it belongs to
     int rotRaw = rotBase;
     if (synced) {
@@ -386,7 +415,7 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
         break;
       }
       case SRC_SCATTERED: {
-        const uint8_t *col = pal[((int)s.pick[i] + (int)rot) % nc];
+        const uint8_t *col = pal[((int)(s.pick[i] & 0x7F) + (int)rot) % nc];
         r = col[0]; g = col[1]; b = col[2];
         break;
       }
@@ -429,7 +458,7 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
         const int waveLen = (2 * unit * nc < 8) ? 8 : 2 * unit * nc;
         const uint8_t idx = (uint8_t)(((p * 256) / waveLen + (s.phase >> 8)) & 255);
         // stepping colours: the trough goes fully dark so the change is hidden in it
-        scale = synced ? s.sine[idx] : (uint8_t)(30 + ((uint16_t)s.sine[idx] * 225u) / 255u);
+        scale = hideChange ? s.sine[idx] : (uint8_t)(30 + ((uint16_t)s.sine[idx] * 225u) / 255u);
         break;
       }
       case BM_COMET: {
@@ -464,6 +493,13 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
         break;
       }
       default: break;
+    }
+
+    // dark: it comes back a different colour. Once per dark spell, or two rolls could land on the old colour.
+    // (Wave is re-rolled at its trough above: at high speed a frame can step over its few black bulbs.)
+    if (rollSynced && !white && c.brightMotion != BM_WAVE) {
+      if (scale != 0) s.pick[i] = (uint8_t)(s.pick[i] & 0x7F);
+      else if (!(s.pick[i] & PICK_ROLLED)) { s.reroll(i, nc); s.pick[i] = (uint8_t)(s.pick[i] | PICK_ROLLED); }
     }
 
     // overlay

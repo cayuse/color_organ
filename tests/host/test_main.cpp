@@ -849,6 +849,73 @@ TEST(roofline_colour_step_follows_the_brightness_motion) {
         roofline::LAP_MOD % 4 == 0 && roofline::LAP_MOD % 5 == 0);
 }
 
+TEST(roofline_reshuffle_follows_the_brightness_motion) {
+  // Scattered + reshuffle: a bulb never changes colour while lit (except on
+  // the pulse flash / under sequential's bright block), and it does come back
+  // a different colour every time the motion has covered it.
+  static roofline::State st;
+  st.reset(17);
+  roofline::Config c;
+  const int N = 200;
+  static int prev[200], last[200];
+  auto setup = [&](uint8_t bm) {
+    roofDefaults(c, N);
+    c.source = roofline::SRC_SCATTERED; c.colorMotion = roofline::CM_RESHUFFLE; c.brightMotion = bm;
+    c.numColors = 3; c.speed = 50; c.dots = 5; c.gap = 0; c.copies = 4;
+    memcpy(c.color[0], "\xFF\x00\x00", 3); memcpy(c.color[1], "\x00\xFF\x00", 3); memcpy(c.color[2], "\x00\x00\xFF", 3);
+    st.resetAnimation();
+    for (int i = 0; i < N; ++i) { prev[i] = -1; last[i] = -1; }
+  };
+  const uint8_t dark[5] = { roofline::BM_WAVE, roofline::BM_COMET, roofline::BM_PAINT, roofline::BM_FIREWORK, roofline::BM_BREATHE };
+  const int minChanges[5] = { N * 8, N * 4, N * 2, N, N };          // in 10 s: wave 1 s, comet 1 s, paint 1.5 s, firework 5 s, breathe 4 s
+  for (int m = 0; m < 5; ++m) {
+    setup(dark[m]);
+    int changes = 0, returns = 0;
+    for (int f = 0; f < 500; ++f) {
+      roofStep(st, c, 20);
+      for (int i = 0; i < N; ++i) {
+        const int id = roofIdent(i);
+        CHECK(id <= 3);
+        if (id >= 0 && id < 3) {
+          if (prev[i] >= 0 && prev[i] < 3) CHECK(id == prev[i]);          // lit in both frames: same colour
+          else if (last[i] >= 0) { ++returns; if (id != last[i]) ++changes; }
+          last[i] = id;
+        }
+        prev[i] = id;
+      }
+    }
+    CHECK(changes >= minChanges[m]);
+    CHECK(changes == returns);                                      // every time it comes back: a different colour
+  }
+  // pulse: on the flash; sequential: under the bright block; both for every bulb
+  const uint8_t lit[2] = { roofline::BM_PULSE, roofline::BM_SEQUENTIAL };
+  for (int m = 0; m < 2; ++m) {
+    setup(lit[m]);
+    int changes = 0;
+    for (int f = 0; f < 500; ++f) {
+      roofStep(st, c, 20);
+      for (int i = 0; i < N; ++i) {
+        const int id = roofIdent(i);
+        CHECK(id >= 0 && id < 3);
+        if (prev[i] >= 0 && id != prev[i]) { ++changes; CHECK(roofLevel(i) == 255); }
+        prev[i] = id;
+      }
+    }
+    CHECK(changes >= N * 8);
+  }
+  // steady keeps reshuffle's own clock (whole string per 4 s), always to a different colour
+  setup(roofline::BM_STEADY);
+  int changes = 0;
+  for (int f = 0; f < 500; ++f) {
+    roofStep(st, c, 20);
+    for (int i = 0; i < N; ++i) { const int id = roofIdent(i); if (prev[i] >= 0 && id != prev[i]) ++changes; prev[i] = id; }
+  }
+  CHECK(changes >= N * 2 && changes <= N * 3);
+  // one colour: nothing to re-roll, nothing breaks
+  c.numColors = 1; c.brightMotion = roofline::BM_WAVE;
+  for (int f = 0; f < 50; ++f) { roofStep(st, c, 20); CHECK(g_frame.bad == 0 && g_frame.writes == N); }
+}
+
 TEST(roofline_overlays_stay_within_bounds) {
   static roofline::State st;
   st.reset(5);
