@@ -389,6 +389,7 @@ TEST(settings_roundtrip) {
   a.organBandMode = BANDS_FIXED;
   a.organLayoutRandom = 1;
   a.roofOverlay = roofline::OV_SNOWFALL; a.roofColor[4][1] = 33; a.roofShowMask = 0x2A5; a.roofShowDwellS = 77;
+  a.roofCopies = 7;
   uint8_t img[SETTINGS_IMAGE_SIZE];
   memset(img, 0xEE, sizeof(img));
   settingsEncode(a, img);
@@ -402,11 +403,15 @@ TEST(settings_roundtrip) {
   CHECK(img[47] == 0xEE);
   CHECK(img[SO_ORGAN_BANDS] == BANDS_FIXED);
   CHECK(img[SO_ORGAN_LAYOUT] == 1);
+  CHECK(img[SO_ROOF_COPIES] == 7);
   CHECK(img[SO_ROOF + 4] == roofline::OV_SNOWFALL && img[SO_ROOF + 11 + 13] == 33 && img[SO_ROOF_SHOW] == 77);
   // an image written by 2.0.x never touched byte 64: whatever is there (0x00
   // on a fresh blob, 0xFF on erased flash) must come up as the new default
   img[SO_ORGAN_BANDS] = 0xFF; CHECK(settingsDecode(img, b)); CHECK(b.organBandMode == BANDS_ADAPTIVE);
   img[SO_ORGAN_BANDS] = 0x00; CHECK(settingsDecode(img, b)); CHECK(b.organBandMode == BANDS_ADAPTIVE);
+  // likewise byte 95, which 2.2 and older never wrote: one copy
+  img[SO_ROOF_COPIES] = 0xFF; CHECK(settingsDecode(img, b)); CHECK(b.roofCopies == 1);
+  img[SO_ROOF_COPIES] = 0x00; CHECK(settingsDecode(img, b)); CHECK(b.roofCopies == 1);
 }
 
 TEST(settings_v1_image_is_read_correctly) {
@@ -440,6 +445,7 @@ TEST(settings_v1_image_is_read_correctly) {
   CHECK(s.totalPixels == 120);
   CHECK(s.organBandMode == BANDS_ADAPTIVE);
   CHECK(s.roofSource == roofline::SRC_BLOCKS && s.roofShowMask == 0x3FFF && s.roofShowDwellS == 30);   // v2.2 defaults
+  CHECK(s.roofCopies == 1);
 }
 
 static bool settingsInRange(const Settings &s) {
@@ -456,6 +462,7 @@ static bool settingsInRange(const Settings &s) {
          s.roofDirection < roofline::DIR_COUNT && s.roofOverlay < roofline::OV_COUNT &&
          s.roofNumColors >= 1 && s.roofNumColors <= roofline::MAX_COLORS && s.roofDots >= 1 && s.roofDots <= 90 &&
          s.roofGap <= 20 && s.roofSpacing >= 1 && s.roofSpacing <= 12 && s.roofSpeed >= 1 && s.roofSpeed <= 100 &&
+         s.roofCopies >= 1 && s.roofCopies <= roofline::MAX_COPIES &&
          s.roofAmount <= 100 && s.roofShowDwellS >= 5 && s.roofShowDwellS <= 240 &&
          s.roofShowMask != 0 && s.roofShowMask < (1u << roofline::SCENE_COUNT);
 }
@@ -525,6 +532,7 @@ TEST(roofline_every_combination_writes_every_pixel_once) {
       c.direction = (uint8_t)dir; c.overlay = (uint8_t)ov;
       c.numColors = (uint8_t)(1 + (src + cm) % 5); c.dots = (uint8_t)(1 + bm * 7); c.gap = (uint8_t)(dir * 3);
       c.spacing = (uint8_t)(1 + ov); c.speed = (uint8_t)(1 + src * 19); c.amount = (uint8_t)(ov * 16);
+      c.copies = (uint8_t)(1 + (src * 5 + cm * 3 + dir) % roofline::MAX_COPIES);
       st.resetAnimation();
       for (int f = 0; f < 3; ++f) {
         roofStep(st, c, (f == 2) ? 100000u : 20u);
@@ -633,6 +641,72 @@ TEST(roofline_comet_travels_and_paint_fills) {
   int maxLit = 0;
   for (int f = 0; f < 3000; ++f) { roofStep(st, c, 20); int k = g_frame.litCount(); if (k > maxLit) maxLit = k; }
   CHECK(maxLit == 100);
+}
+
+TEST(roofline_copies_run_evenly_spaced) {
+  static roofline::State st;
+  st.reset(11);
+  roofline::Config c;
+  roofDefaults(c, 200);
+  c.source = roofline::SRC_SINGLE; c.speed = 50; c.dots = 5; c.gap = 0;
+  c.copies = 4;                                             // 4 segments of 50
+  // comet: 4 identical comets 50 apart, moving at the single comet's 50 px/s
+  c.brightMotion = roofline::BM_COMET;
+  st.resetAnimation();
+  int head0 = -1;
+  for (int f = 0; f < 120; ++f) {
+    roofStep(st, c, 20);
+    for (int i = 0; i < 200; ++i) CHECK(g_frame.lit(i) == g_frame.lit((i + 50) % 200));
+    for (int i = 0; i < 200; ++i) CHECK(g_frame.px[i][0] == g_frame.px[(i + 50) % 200][0]);
+    int k = g_frame.litCount();
+    CHECK(k % 4 == 0 && k >= 4 * 20 && k <= 4 * 25);        // tail 200/8 = 25 each (its dimmest bulbs round to dark)
+    if (f == 9) { for (int i = 0; i < 50; ++i) if (g_frame.px[i][0] == 255) head0 = i; }
+    if (f == 29) { int h = -1; for (int i = 0; i < 50; ++i) if (g_frame.px[i][0] == 255) h = i; CHECK(head0 >= 0 && h == head0 + 20); }
+  }
+  // paint: every segment fills together, in a quarter of the single-copy time
+  c.brightMotion = roofline::BM_PAINT;                      // 6 s * 50/200 = 1.5 s per cycle
+  st.resetAnimation();
+  int prev = 0;
+  for (int f = 0; f < 37; ++f) {
+    roofStep(st, c, 20);
+    int k = g_frame.litCount(); CHECK(k >= prev && k % 4 == 0); prev = k;
+    for (int i = 0; i < 150; ++i) CHECK(g_frame.lit(i) == g_frame.lit(i + 50));
+  }
+  CHECK(prev >= 4 * 48);
+  // stacker: four stacks grow at the segment ends and fill the string
+  c.brightMotion = roofline::BM_STACKER; c.dots = 10; c.speed = 100;
+  st.resetAnimation();
+  int maxLit = 0;
+  for (int f = 0; f < 400; ++f) {
+    roofStep(st, c, 20);
+    for (int i = 0; i < 150; ++i) CHECK(g_frame.lit(i) == g_frame.lit(i + 50));
+    int k = g_frame.litCount(); if (k > maxLit) maxLit = k;
+  }
+  CHECK(maxLit == 200);                                     // the single copy needs ~3000 frames for 100 px
+  // sequential: 40 blocks of 5, every 10th lit, stepping together
+  c.brightMotion = roofline::BM_SEQUENTIAL; c.dots = 5; c.speed = 50;
+  st.resetAnimation();
+  bool seenUnit[10] = {false};
+  for (int f = 0; f < 40; ++f) {                            // 3 s * 10/40 = 750 ms per cycle
+    roofStep(st, c, 20);
+    int bright = 0, active = -1;
+    for (int i = 0; i < 200; ++i) if (g_frame.px[i][0] == 255) { ++bright; if (active < 0) active = i / 5; }
+    CHECK(bright == 4 * 5 && active >= 0 && active < 10);
+    for (int i = 0; i < 150; ++i) CHECK(g_frame.px[i][0] == g_frame.px[i + 50][0]);
+    seenUnit[active] = true;
+  }
+  for (int k = 0; k < 10; ++k) CHECK(seenUnit[k]);
+  // a length the copies do not divide: the short segment is the first one,
+  // so every stack still completes; more copies than pixels is clamped
+  roofDefaults(c, 103);
+  c.source = roofline::SRC_SINGLE; c.brightMotion = roofline::BM_STACKER; c.dots = 4; c.speed = 100; c.copies = 4;   // seg 26, pad 1
+  st.resetAnimation();
+  maxLit = 0;
+  for (int f = 0; f < 400; ++f) { roofStep(st, c, 20); int k = g_frame.litCount(); if (k > maxLit) maxLit = k; }
+  CHECK(maxLit == 103);
+  roofDefaults(c, 3);
+  c.brightMotion = roofline::BM_COMET; c.copies = 16;
+  for (int f = 0; f < 50; ++f) { roofStep(st, c, 20); CHECK(g_frame.bad == 0 && g_frame.writes == 3 && g_frame.litCount() == 3); }
 }
 
 TEST(roofline_overlays_stay_within_bounds) {

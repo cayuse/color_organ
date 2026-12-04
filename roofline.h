@@ -10,6 +10,10 @@
 // plus a direction (forward, backward, middle-out, out-to-middle), a palette of
 // up to 5 colours, bulbs-per-colour, dark gaps, bulb spacing (light every k-th
 // pixel to imitate a sparse C9 string), a speed and an overlay amount.
+// `copies` runs the travelling brightness motions (comet, paint, stacker,
+// sequential, firework charge) as that many evenly spaced copies, each moving
+// at the same bulbs-per-second as a single one would, so a long string does
+// not wait on one pattern crossing all of it.
 //
 // A "show" is a built-in list of such picks (using the user's palette) that is
 // rotated through every dwell interval.
@@ -35,6 +39,7 @@ namespace roofline {
 constexpr int      MAX_COLORS = 5;
 constexpr uint32_t DT_MAX_MS  = 100;
 constexpr int      MAX_FLAKES = 8;
+constexpr int      MAX_COPIES = 16;
 
 enum Source : uint8_t       { SRC_SINGLE, SRC_BLOCKS, SRC_SCATTERED, SRC_GRADIENT, SRC_MIRRORED, SRC_RAINBOW, SRC_COUNT };
 enum ColorMotion : uint8_t  { CM_FIXED, CM_STEP, CM_SLIDE, CM_DRIFT, CM_BREATHE, CM_RESHUFFLE, CM_COUNT };
@@ -53,6 +58,7 @@ struct Config {
   uint8_t  speed;                    // 1..100
   uint8_t  amount;                   // 0..100  overlay density / strength
   uint8_t  brightness;               // 0..255  global
+  uint8_t  copies;                   // 1..MAX_COPIES  evenly spaced copies of the travelling motion
 };
 
 // Clamp every field into its legal range. Safe on any bit pattern.
@@ -74,6 +80,8 @@ static inline void sanitize(Config &c) {
   if (c.speed < 1) c.speed = 1;
   if (c.speed > 100) c.speed = 100;
   if (c.amount > 100) c.amount = 100;
+  if (c.copies < 1) c.copies = 1;
+  if (c.copies > MAX_COPIES) c.copies = MAX_COPIES;
 }
 
 struct State {
@@ -235,23 +243,38 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
     case BM_FIREWORK:   period = speedMs(c.speed, 5000); break;
     default:            period = 1000; break;
   }
-  s.phase = advance(s.phase32, dt, period);
+  // Copies: the travelling motions run in `copies` segments of `seg` pixels.
+  // The segments are aligned to the far end (`pad` pixels are cut off the
+  // first one), so every stack lands on a whole segment end. With one copy
+  // seg == n and pad == 0: exactly the single-pattern behaviour.
+  const int copies = ((int)c.copies > n) ? n : (int)c.copies;                  // 1..n
+  const int seg = (n + copies - 1) / copies;                                   // 1..n
+  const int pad = seg * copies - n;                                            // 0..copies-1
+  const bool train = copies > 1;
   const int unit = (int)c.dots + (int)c.gap;                                   // one colour's run, in pixels
-  const int tail = (n / 8 < 3) ? 3 : n / 8;                                   // comet tail
-  const int cometSpan = n + tail;                                              // head runs off the end
-  const int cometHead = (int)(((uint32_t)s.phase * (uint32_t)cometSpan) >> 16);
-  const int paintFill = (int)(((uint32_t)s.phase * (uint32_t)(2 * n)) >> 16);  // 0..2n
   const int nUnits = (n + unit - 1) / unit;
-  const int activeUnit = (int)(((uint32_t)s.phase * (uint32_t)nUnits) >> 16);
+  const int unitCopies = (copies > nUnits) ? nUnits : copies;
+  const int segUnits = (nUnits + unitCopies - 1) / unitCopies;                 // sequential: units per copy, 1..nUnits
+  if (train) {                                                                 // same bulbs per second as a single copy
+    if (c.brightMotion == BM_COMET || c.brightMotion == BM_PAINT) period = period * (uint32_t)seg / (uint32_t)n;
+    else if (c.brightMotion == BM_SEQUENTIAL) period = period * (uint32_t)segUnits / (uint32_t)nUnits;
+  }
+  s.phase = advance(s.phase32, dt, period);
+  int tail = (n / 8 < 3) ? 3 : n / 8;                                         // comet tail
+  if (train && tail > seg) tail = seg;
+  const int cometSpan = train ? seg : n + tail;                                // one copy: head runs off the end; more: they wrap
+  const int cometHead = (int)(((uint32_t)s.phase * (uint32_t)cometSpan) >> 16);
+  const int paintFill = (int)(((uint32_t)s.phase * (uint32_t)(2 * seg)) >> 16);  // 0..2*seg
+  const int activeUnit = (int)(((uint32_t)s.phase * (uint32_t)segUnits) >> 16);
   if (c.brightMotion == BM_STACKER) {
     const int block = (int)c.dots;
     const uint32_t v = ((uint32_t)c.speed * 64u * dt) / 100u;                 // Q8 px per frame: 2.5 px/s per speed unit
     s.flyPos += v ? v : 1u;
-    if (s.stacked >= n) { s.stacked = 0; s.flyPos = 0; }
-    const int limit = n - (int)s.stacked - block;
+    if (s.stacked >= seg) { s.stacked = 0; s.flyPos = 0; }
+    const int limit = seg - (int)s.stacked - block;
     if ((int)(s.flyPos >> 8) >= limit) {
       s.stacked = (uint16_t)(s.stacked + block);
-      if (s.stacked > n) s.stacked = (uint16_t)n;
+      if (s.stacked > seg) s.stacked = (uint16_t)seg;
       s.flyPos = 0;
     }
   } else {
@@ -261,7 +284,7 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
   const bool pulseOn = (s.phase < 6554);                                       // first 10 % of the cycle
   // firework: 0..40 % a white charge runs, 40..50 % burst, 50..100 % fade
   const uint32_t fw = s.phase;
-  const int chargePos = (int)((fw * 5u / 2u * (uint32_t)n) >> 16);            // 0..n during the first 40 %
+  const int chargePos = (int)((fw * 5u / 2u * (uint32_t)seg) >> 16);          // 0..seg during the first 40 %
 
   // ---- overlay clocks
   const bool twinkly = (c.overlay == OV_TWINKLE || c.overlay == OV_GLISTEN);
@@ -302,6 +325,7 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
   // ---- per pixel
   for (int i = 0; i < n; ++i) {
     const int p = effPos(i, n, c.direction);
+    const int pl = (p + pad) % seg;                                          // position inside its copy
     uint8_t r = 0, g = 0, b = 0;
 
     // colour source
@@ -359,26 +383,27 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
         break;
       }
       case BM_COMET: {
-        const int d = cometHead - p;
+        int d = cometHead - pl;
+        if (train && d < 0) d += seg;
         if (d < 0 || d >= tail) scale = 0;
         else { const int k = tail - d; scale = (uint8_t)((k * k * 255) / (tail * tail)); }
         break;
       }
       case BM_PAINT:
-        scale = (uint8_t)((paintFill < n) ? ((p < paintFill) ? 255 : 0) : ((p < paintFill - n) ? 0 : 255));
+        scale = (uint8_t)((paintFill < seg) ? ((pl < paintFill) ? 255 : 0) : ((pl < paintFill - seg) ? 0 : 255));
         break;
       case BM_STACKER: {
         const int fly = (int)(s.flyPos >> 8);
-        const bool lit = (p >= n - (int)s.stacked) || (p >= fly && p < fly + (int)c.dots);
+        const bool lit = (pl >= seg - (int)s.stacked) || (pl >= fly && pl < fly + (int)c.dots);
         scale = (uint8_t)(lit ? 255 : 0);
         break;
       }
       case BM_BREATHE:    scale = globalBreathe; break;
       case BM_PULSE:      scale = (uint8_t)(pulseOn ? 255 : 60); break;
-      case BM_SEQUENTIAL: scale = (uint8_t)((p / unit == activeUnit) ? 255 : 50); break;
+      case BM_SEQUENTIAL: scale = (uint8_t)(((p / unit) % segUnits == activeUnit) ? 255 : 50); break;
       case BM_FIREWORK: {
         if (fw < 26214u) {                                                      // charge
-          const int d = chargePos - p;
+          const int d = chargePos - pl;
           if (d >= 0 && d < 3) { white = true; scale = (uint8_t)(255 - d * 80); } else scale = 0;
         } else if (fw < 32768u) {
           scale = 255;                                                          // burst

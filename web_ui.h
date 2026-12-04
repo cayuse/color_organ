@@ -477,6 +477,7 @@ void sendRooflinePage() {
   pageSelect("Brightness motion", "bmotion", ROOF_BMOTIONS, roofline::BM_COUNT, cfg.roofBrightMotion);
   pageSelect("Direction", "dir", ROOF_DIRS, roofline::DIR_COUNT, cfg.roofDirection);
   pageSlider("Speed", "spd", "speed", 1, 100, cfg.roofSpeed, nullptr);
+  pageSlider("Copies along the string (comet, paint, stacker, sequential, firework)", "cp", "copies", 1, roofline::MAX_COPIES, cfg.roofCopies, nullptr);
 
   page.print("<hr><h2>Overlay</h2>");
   pageSelect("Sparkle", "overlay", ROOF_OVERLAYS, roofline::OV_COUNT, cfg.roofOverlay);
@@ -644,6 +645,7 @@ void handleRoofline() {
   if (argLong("spacing", 1, 12, v)) { cfg.roofSpacing = (uint8_t)v; settingsMarkDirty(); }
   if (argLong("speed", 1, 100, v)) { cfg.roofSpeed = (uint8_t)v; settingsMarkDirty(); }
   if (argLong("amount", 0, 100, v)) { cfg.roofAmount = (uint8_t)v; settingsMarkDirty(); }
+  if (argLong("copies", 1, roofline::MAX_COPIES, v)) { cfg.roofCopies = (uint8_t)v; settingsMarkDirty(); }
   if (argLong("dwell", 5, 240, v)) { cfg.roofShowDwellS = (uint8_t)v; settingsMarkDirty(); }
   long on;
   if (argLong("scene", 0, roofline::SCENE_COUNT - 1, v) && argLong("on", 0, 1, on)) {

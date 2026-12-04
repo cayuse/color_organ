@@ -18,7 +18,7 @@
 #include "roofline.h"
 
 #define SETTINGS_MAGIC        0xABCEu
-#define SETTINGS_IMAGE_SIZE   95      // bytes of the EEPROM image this file owns
+#define SETTINGS_IMAGE_SIZE   96      // bytes of the EEPROM image this file owns
 #define EEPROM_SIZE           512     // size of the NVS blob (unchanged from v1)
 
 // Offsets inside the image. Gaps are legacy bytes that are preserved untouched.
@@ -39,7 +39,8 @@ enum : uint8_t {
   SO_ROOF           = 65,  // v2.2: source, colorMotion, brightMotion, direction, overlay, numColors,
                            //       dots, gap, spacing, speed, amount (65..75), 5 x RGB (76..90)
   SO_ROOF_SHOW      = 91,  // dwell s, mask u16 LE (91..93)
-  SO_ORGAN_LAYOUT   = 94   // v2.2: 0 = block layout, 1 = random pixels (was mode 5)
+  SO_ORGAN_LAYOUT   = 94,  // v2.2: 0 = block layout, 1 = random pixels (was mode 5)
+  SO_ROOF_COPIES    = 95   // v2.3: copies of the travelling motion (0 in older images = 1)
 };
 
 enum : uint8_t { COLOR_ORDER_GRB = 0, COLOR_ORDER_RGB = 1 };
@@ -67,6 +68,7 @@ struct Settings {
   uint8_t  roofNumColors;          // 1..5
   uint8_t  roofColor[roofline::MAX_COLORS][3];
   uint8_t  roofDots, roofGap, roofSpacing, roofSpeed, roofAmount;
+  uint8_t  roofCopies;             // 1..roofline::MAX_COPIES
   uint8_t  roofShowDwellS;         // 5..240 s per scene
   uint16_t roofShowMask;           // bit per scene; 0 = all
 
@@ -114,6 +116,7 @@ static inline void settingsDefaults(Settings &s) {
   };
   memcpy(s.roofColor, roofPal, sizeof(s.roofColor));
   s.roofDots = 5; s.roofGap = 0; s.roofSpacing = 1; s.roofSpeed = 50; s.roofAmount = 40;
+  s.roofCopies = 1;
   s.roofShowDwellS = 30;
   s.roofShowMask = 0x3FFF;
   s.cyclerSpeed = 50;
@@ -141,6 +144,7 @@ static inline void settingsRoofConfig(const Settings &s, roofline::Config &c) {
   c.numColors = s.roofNumColors;
   memcpy(c.color, s.roofColor, sizeof(c.color));
   c.dots = s.roofDots; c.gap = s.roofGap; c.spacing = s.roofSpacing; c.speed = s.roofSpeed; c.amount = s.roofAmount;
+  c.copies = s.roofCopies;
   c.brightness = s.brightness;
 }
 
@@ -162,6 +166,8 @@ static inline void settingsSanitize(Settings &s) {
   if (s.organVisualMode > VISUAL_VU) s.organVisualMode = d.organVisualMode;
   if (s.organMotionMode > MOTION_MIRRORED) s.organMotionMode = d.organMotionMode;
   if (s.organBandMode > BANDS_FIXED) s.organBandMode = d.organBandMode;
+  // an image from 2.2 or older never wrote this byte (0x00 or 0xFF): one copy, not a clamp to 16
+  if (s.roofCopies < 1 || s.roofCopies > roofline::MAX_COPIES) s.roofCopies = d.roofCopies;
   {
     roofline::Config c;
     settingsRoofConfig(s, c);
@@ -169,6 +175,7 @@ static inline void settingsSanitize(Settings &s) {
     s.roofSource = c.source; s.roofColorMotion = c.colorMotion; s.roofBrightMotion = c.brightMotion;
     s.roofDirection = c.direction; s.roofOverlay = c.overlay; s.roofNumColors = c.numColors;
     s.roofDots = c.dots; s.roofGap = c.gap; s.roofSpacing = c.spacing; s.roofSpeed = c.speed; s.roofAmount = c.amount;
+    s.roofCopies = c.copies;
   }
   if (s.roofShowDwellS < 5 || s.roofShowDwellS > 240) s.roofShowDwellS = d.roofShowDwellS;
   s.roofShowMask &= (uint16_t)((1u << roofline::SCENE_COUNT) - 1u);
@@ -215,6 +222,7 @@ static inline bool settingsDecode(const uint8_t *img, Settings &s) {
   s.roofShowMask = rdU16(img + SO_ROOF_SHOW + 1);
   }
   s.organLayoutRandom = img[SO_ORGAN_LAYOUT];
+  s.roofCopies = img[SO_ROOF_COPIES];      // never written by 2.2 and older: sanitised to 1
 
   s.cyclerSpeed = img[SO_CYCLER + 0];
   s.cyclerPixels = rdU16(img + SO_CYCLER + 2);
@@ -257,6 +265,7 @@ static inline void settingsEncode(const Settings &s, uint8_t *img) {
   img[SO_ROOF_SHOW + 0] = s.roofShowDwellS;
   wrU16(img + SO_ROOF_SHOW + 1, s.roofShowMask);
   img[SO_ORGAN_LAYOUT] = s.organLayoutRandom;
+  img[SO_ROOF_COPIES] = s.roofCopies;
 
   img[SO_CYCLER + 0] = s.cyclerSpeed;
   wrU16(img + SO_CYCLER + 2, s.cyclerPixels);
@@ -283,5 +292,6 @@ static_assert(SO_TOTAL_PIXELS + 2 == SO_ORGAN_BANDS, "band mode overlaps total p
 static_assert(SO_ORGAN_BANDS + 1 == SO_ROOF, "roofline config overlaps band mode");
 static_assert(SO_ROOF + 11 + sizeof(((Settings *)0)->roofColor) == SO_ROOF_SHOW, "roofline colours overlap show config");
 static_assert(SO_ROOF_SHOW + 3 == SO_ORGAN_LAYOUT, "organ layout overlaps roofline show");
-static_assert(SO_ORGAN_LAYOUT + 1 == SETTINGS_IMAGE_SIZE, "image size does not cover organ layout");
+static_assert(SO_ORGAN_LAYOUT + 1 == SO_ROOF_COPIES, "roofline copies overlaps organ layout");
+static_assert(SO_ROOF_COPIES + 1 == SETTINGS_IMAGE_SIZE, "image size does not cover roofline copies");
 static_assert(SO_CHASE + 6 == SO_TOTAL_PIXELS, "chase config overlaps pixel count");
