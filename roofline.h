@@ -25,7 +25,9 @@
 // "Reshuffle" follows the same rule: a scattered bulb is re-rolled (always to
 // a different colour) only while it is dark, in its wave trough, on the pulse
 // flash, or as sequential's bright block arrives. Breathe dips to black too
-// when colours change with it. Only steady keeps reshuffle's own clock.
+// when colours change with it. Steady has nothing to hide a change in, so it
+// keeps reshuffle's own clock - unless the sparkle overlay is on: then a bulb
+// is re-rolled exactly when it flashes white.
 //
 // A "show" is a built-in list of such picks (using the user's palette) that is
 // rotated through every dwell interval.
@@ -226,6 +228,7 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
   memcpy(pal, c.color, sizeof(pal));
   const bool synced = (c.colorMotion == CM_STEP) && stepSynced(c.brightMotion);
   const bool rollSynced = (c.colorMotion == CM_RESHUFFLE) && stepSynced(c.brightMotion);
+  const bool rollOnSparkle = (c.colorMotion == CM_RESHUFFLE) && !rollSynced && (c.overlay == OV_SPARKLE);
   const bool hideChange = synced || rollSynced;       // wave and breathe dip to black to cover the change
   if (s.lap >= LAP_MOD) s.lap = 0;
   if (c.colorMotion == CM_STEP && !synced) {
@@ -253,7 +256,7 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
       const int k2 = (k + 1) % nc;
       for (int ch = 0; ch < 3; ++ch) pal[k][ch] = lerp8(c.color[k][ch], c.color[k2][ch], t);
     }
-  } else if (c.colorMotion == CM_RESHUFFLE && !rollSynced) {
+  } else if (c.colorMotion == CM_RESHUFFLE && !rollSynced && !rollOnSparkle) {
     s.reshuffleMs += dt;
     const uint32_t period = speedMs(c.speed, 4000) / (uint32_t)n + 1u;   // whole string re-rolled per period
     int guard = 64;
@@ -339,7 +342,11 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
     sparkles = (int)(s.spawnAcc / 100000u);
     s.spawnAcc %= 100000u;
     if (sparkles > 32) sparkles = 32;
-    for (int k = 0; k < sparkles; ++k) s.ov[s.random() % (uint32_t)n] = 255;
+    for (int k = 0; k < sparkles; ++k) {
+      const int at = (int)(s.random() % (uint32_t)n);
+      s.ov[at] = 255;                                                          // full white this frame...
+      if (rollOnSparkle) s.reroll(at, nc);                                     // ...so it fades back to a new colour
+    }
   }
   if (c.overlay == OV_SNOWFALL) {
     const int flakes = 1 + (int)c.amount * (MAX_FLAKES - 1) / 100;

@@ -911,6 +911,27 @@ TEST(roofline_reshuffle_follows_the_brightness_motion) {
     for (int i = 0; i < N; ++i) { const int id = roofIdent(i); if (prev[i] >= 0 && id != prev[i]) ++changes; prev[i] = id; }
   }
   CHECK(changes >= N * 2 && changes <= N * 3);
+  // steady + sparkle: a bulb changes only under its own white flash (two flashes
+  // back to back can land on the old colour again, so not every flash shows a change)
+  setup(roofline::BM_STEADY);
+  c.overlay = roofline::OV_SPARKLE; c.amount = 30;
+  static bool flashed[200];
+  for (int i = 0; i < N; ++i) flashed[i] = false;
+  changes = 0;
+  int flashes = 0;
+  for (int f = 0; f < 1000; ++f) {
+    roofStep(st, c, 20);
+    for (int i = 0; i < N; ++i) {
+      const uint8_t *q = g_frame.px[i];
+      if (q[0] == 255 && q[1] == 255 && q[2] == 255) { if (!flashed[i]) ++flashes; flashed[i] = true; continue; }
+      const int id = roofIdent(i);
+      if (id < 0 || id >= 3) continue;                       // still fading back from white
+      if (last[i] >= 0 && id != last[i]) { ++changes; CHECK(flashed[i]); }
+      flashed[i] = false; last[i] = id;
+    }
+  }
+  CHECK(changes > N * 3 && changes <= flashes);
+  c.overlay = roofline::OV_NONE;
   // one colour: nothing to re-roll, nothing breaks
   c.numColors = 1; c.brightMotion = roofline::BM_WAVE;
   for (int f = 0; f < 50; ++f) { roofStep(st, c, 20); CHECK(g_frame.bad == 0 && g_frame.writes == N); }
