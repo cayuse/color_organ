@@ -709,6 +709,124 @@ TEST(roofline_copies_run_evenly_spaced) {
   for (int f = 0; f < 50; ++f) { roofStep(st, c, 20); CHECK(g_frame.bad == 0 && g_frame.writes == 3 && g_frame.litCount() == 3); }
 }
 
+// Which palette colour a bulb shows with a pure red/green/blue palette:
+// 0..2, -1 dark, 3 white/mixed.
+static int roofIdent(int i) {
+  const uint8_t *q = g_frame.px[i];
+  const int lit = (q[0] ? 1 : 0) + (q[1] ? 1 : 0) + (q[2] ? 1 : 0);
+  if (lit == 0) return -1;
+  if (lit > 1) return 3;
+  return q[0] ? 0 : (q[1] ? 1 : 2);
+}
+static uint8_t roofLevel(int i) {
+  const uint8_t *q = g_frame.px[i];
+  return (uint8_t)(q[0] | q[1] | q[2]);
+}
+
+TEST(roofline_colour_step_follows_the_brightness_motion) {
+  // Colour motion "step" with a cyclic brightness motion: a bulb never changes
+  // colour while it is lit, except where the motion itself hides the change.
+  static roofline::State st;
+  st.reset(13);
+  roofline::Config c;
+  static int prev[200];
+  const int N = 200;
+  auto setup = [&](uint8_t bm, uint8_t copies) {
+    roofDefaults(c, N);
+    c.source = roofline::SRC_SINGLE; c.colorMotion = roofline::CM_STEP; c.brightMotion = bm;
+    c.numColors = 3; c.speed = 50; c.dots = 5; c.gap = 0; c.copies = copies;
+    memcpy(c.color[0], "\xFF\x00\x00", 3); memcpy(c.color[1], "\x00\xFF\x00", 3); memcpy(c.color[2], "\x00\x00\xFF", 3);
+    st.resetAnimation();
+    for (int i = 0; i < N; ++i) prev[i] = -1;
+  };
+  // comet, paint, firework (one copy and four): no change while lit, yet the colours do rotate
+  const uint8_t dark[3] = { roofline::BM_COMET, roofline::BM_PAINT, roofline::BM_FIREWORK };
+  for (int m = 0; m < 3; ++m) for (int copies = 1; copies <= 4; copies += 3) {
+    setup(dark[m], (uint8_t)copies);
+    bool seen[3] = {false, false, false};
+    for (int f = 0; f < 1500; ++f) {                         // 30 s
+      roofStep(st, c, 20);
+      for (int i = 0; i < N; ++i) {
+        const int id = roofIdent(i);
+        if (id >= 0 && id < 3) seen[id] = true;
+        if (id >= 0 && id < 3 && prev[i] >= 0 && prev[i] < 3) CHECK(id == prev[i]);
+        prev[i] = id;
+      }
+    }
+    CHECK(seen[0] && seen[1] && seen[2]);
+  }
+  // four comets: each has one colour along its whole length, neighbours differ, and it keeps it as it travels
+  setup(roofline::BM_COMET, 4);
+  for (int f = 0; f < 600; ++f) {
+    roofStep(st, c, 20);
+    int runs = 0, distinct = 0; bool has[3] = {false, false, false};
+    for (int i = 0; i < N; ++i) {
+      const int id = roofIdent(i);
+      if (id < 0) continue;
+      if (i > 0 && roofIdent(i - 1) >= 0) CHECK(id == roofIdent(i - 1));   // tails are 25 of 50: runs are separated by dark
+      else ++runs;
+      has[id] = true;
+    }
+    for (int k = 0; k < 3; ++k) if (has[k]) ++distinct;
+    CHECK(runs >= 4 && runs <= 5 && distinct == 3);
+  }
+  // stacker: blocks keep the colour they flew in with; nothing changes while lit until the full stack clears
+  setup(roofline::BM_STACKER, 4);
+  c.speed = 100;
+  int prevLit = 0; bool mixedStack = false;
+  for (int f = 0; f < 1200; ++f) {
+    roofStep(st, c, 20);
+    const int litNow = g_frame.litCount();
+    const bool cleared = litNow < prevLit - 20;
+    for (int i = 0; i < N; ++i) {
+      const int id = roofIdent(i);
+      // (the first bulbs of a copy are where the next block appears right behind the one that just left)
+      if (!cleared && i % 50 >= 10 && id >= 0 && prev[i] >= 0) CHECK(id == prev[i]);
+      prev[i] = id;
+    }
+    if (roofIdent(199) >= 0 && roofIdent(194) >= 0 && roofIdent(199) != roofIdent(194)) mixedStack = true;
+    prevLit = litNow;
+  }
+  CHECK(mixedStack);
+  // sequential: a bulb changes colour only as the bright block arrives on it
+  setup(roofline::BM_SEQUENTIAL, 4);
+  int changes = 0;
+  for (int f = 0; f < 600; ++f) {
+    roofStep(st, c, 20);
+    for (int i = 0; i < N; ++i) {
+      const int id = roofIdent(i);
+      CHECK(id >= 0 && id < 3);
+      if (prev[i] >= 0 && id != prev[i]) { ++changes; CHECK(roofLevel(i) == 255); }
+      prev[i] = id;
+    }
+  }
+  CHECK(changes > 100);
+  // breathe: at the dimmest point; pulse: on the flash
+  setup(roofline::BM_BREATHE, 1);
+  changes = 0;
+  for (int f = 0; f < 1500; ++f) {
+    roofStep(st, c, 20);
+    const int id = roofIdent(0);
+    if (prev[0] >= 0 && id != prev[0]) { ++changes; CHECK(roofLevel(0) <= 42); }
+    for (int i = 1; i < N; ++i) CHECK(roofIdent(i) == id);
+    prev[0] = id;
+  }
+  CHECK(changes >= 6);
+  setup(roofline::BM_PULSE, 1);
+  changes = 0;
+  for (int f = 0; f < 500; ++f) {
+    roofStep(st, c, 20);
+    const int id = roofIdent(0);
+    if (prev[0] >= 0 && id != prev[0]) { ++changes; CHECK(roofLevel(0) == 255); }
+    prev[0] = id;
+  }
+  CHECK(changes >= 8);
+  // steady keeps its own clock (covered by roofline_colour_step_and_single)
+  CHECK(!roofline::stepSynced(roofline::BM_STEADY) && !roofline::stepSynced(roofline::BM_WAVE));
+  CHECK(roofline::LAP_MOD % 1 == 0 && roofline::LAP_MOD % 2 == 0 && roofline::LAP_MOD % 3 == 0 &&
+        roofline::LAP_MOD % 4 == 0 && roofline::LAP_MOD % 5 == 0);
+}
+
 TEST(roofline_overlays_stay_within_bounds) {
   static roofline::State st;
   st.reset(5);

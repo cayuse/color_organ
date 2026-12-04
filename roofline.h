@@ -15,6 +15,12 @@
 // at the same bulbs-per-second as a single one would, so a long string does
 // not wait on one pattern crossing all of it.
 //
+// Colour motion "step" never changes a lit bulb's colour on a clock of its own
+// when the brightness motion has a cycle (stepSynced()): the palette steps
+// with that cycle instead - each comet and each stacker block carries its own
+// colour, paint and firework change while dark, breathe at its dimmest point,
+// pulse on the flash, and sequential's bright block repaints as it passes.
+//
 // A "show" is a built-in list of such picks (using the user's palette) that is
 // rotated through every dwell interval.
 //
@@ -40,6 +46,7 @@ constexpr int      MAX_COLORS = 5;
 constexpr uint32_t DT_MAX_MS  = 100;
 constexpr int      MAX_FLAKES = 8;
 constexpr int      MAX_COPIES = 16;
+constexpr int      LAP_MOD    = 60;      // a multiple of every palette size 1..MAX_COLORS
 
 enum Source : uint8_t       { SRC_SINGLE, SRC_BLOCKS, SRC_SCATTERED, SRC_GRADIENT, SRC_MIRRORED, SRC_RAINBOW, SRC_COUNT };
 enum ColorMotion : uint8_t  { CM_FIXED, CM_STEP, CM_SLIDE, CM_DRIFT, CM_BREATHE, CM_RESHUFFLE, CM_COUNT };
@@ -96,7 +103,8 @@ struct State {
   uint32_t stepMs;                   // colour step accumulator
   uint32_t slideMs;                  // colour slide accumulator
   uint32_t reshuffleMs;
-  uint16_t colorOffset;              // palette rotation (STEP)
+  uint16_t colorOffset;              // palette rotation (STEP on its own clock)
+  uint8_t  lap;                      // brightness cycles completed, modulo LAP_MOD (STEP synced to the motion)
   uint16_t slide;                    // pixel shift (SLIDE), reduced modulo the pattern length
   uint16_t hue;                      // 0..359 drift offset
   uint16_t stacked;                  // STACKER: pixels stacked at the far end
@@ -118,7 +126,7 @@ struct State {
   void resetAnimation() {
     phase = 0; phase2 = 0; phase32 = 0; phase2_32 = 0;
     stepMs = 0; slideMs = 0; reshuffleMs = 0;
-    colorOffset = 0; slide = 0; hue = 0;
+    colorOffset = 0; lap = 0; slide = 0; hue = 0;
     stacked = 0; flyPos = 0;
     for (int i = 0; i < MAX_FLAKES; ++i) flake[i] = (uint16_t)(random() % (MAX_PIXELS * 16u));
     spawnAcc = 0;
@@ -181,6 +189,16 @@ static inline int effPos(int i, int n, uint8_t dir) {
   }
 }
 
+// True when colour motion STEP follows this brightness motion's cycle instead
+// of its own clock (steady and wave have no moment to hide a change in).
+static inline bool stepSynced(uint8_t brightMotion) {
+  switch (brightMotion) {
+    case BM_COMET: case BM_PAINT: case BM_STACKER: case BM_BREATHE:
+    case BM_PULSE: case BM_SEQUENTIAL: case BM_FIREWORK: return true;
+    default: return false;
+  }
+}
+
 // ---------------------------------------------------------------- the frame
 // One frame: advances every clock by dtMs and emits every pixel through
 // setPixel(int index, uint8_t r, uint8_t g, uint8_t b).
@@ -194,7 +212,9 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
   // ---- palette for this frame (colour motion that acts on the palette)
   uint8_t pal[MAX_COLORS][3];
   memcpy(pal, c.color, sizeof(pal));
-  if (c.colorMotion == CM_STEP) {
+  const bool synced = (c.colorMotion == CM_STEP) && stepSynced(c.brightMotion);
+  if (s.lap >= LAP_MOD) s.lap = 0;
+  if (c.colorMotion == CM_STEP && !synced) {
     s.stepMs += dt;
     const uint32_t period = speedMs(c.speed, 1000);
     while (s.stepMs >= period) { s.stepMs -= period; s.colorOffset = (uint16_t)((s.colorOffset + 1u) % (uint16_t)nc); }
@@ -229,7 +249,6 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
     }
     if (s.reshuffleMs >= period) s.reshuffleMs = 0;
   }
-  const uint16_t rot = (c.colorMotion == CM_STEP) ? s.colorOffset : 0;
 
   // ---- brightness motion clocks
   uint32_t period;
@@ -259,7 +278,9 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
     if (c.brightMotion == BM_COMET || c.brightMotion == BM_PAINT) period = period * (uint32_t)seg / (uint32_t)n;
     else if (c.brightMotion == BM_SEQUENTIAL) period = period * (uint32_t)segUnits / (uint32_t)nUnits;
   }
+  const uint16_t prevPhase = s.phase;
   s.phase = advance(s.phase32, dt, period);
+  if (c.brightMotion != BM_STACKER && s.phase < prevPhase) s.lap = (uint8_t)((s.lap + 1) % LAP_MOD);   // a cycle ended
   int tail = (n / 8 < 3) ? 3 : n / 8;                                         // comet tail
   if (train && tail > seg) tail = seg;
   const int cometSpan = train ? seg : n + tail;                                // one copy: head runs off the end; more: they wrap
@@ -270,7 +291,7 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
     const int block = (int)c.dots;
     const uint32_t v = ((uint32_t)c.speed * 64u * dt) / 100u;                 // Q8 px per frame: 2.5 px/s per speed unit
     s.flyPos += v ? v : 1u;
-    if (s.stacked >= seg) { s.stacked = 0; s.flyPos = 0; }
+    if (s.stacked >= seg) { s.stacked = 0; s.flyPos = 0; s.lap = (uint8_t)((s.lap + 1) % LAP_MOD); }
     const int limit = seg - (int)s.stacked - block;
     if ((int)(s.flyPos >> 8) >= limit) {
       s.stacked = (uint16_t)(s.stacked + block);
@@ -282,6 +303,10 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
   }
   const uint8_t globalBreathe = (uint8_t)(40 + ((uint16_t)s.sine[s.phase >> 8] * 215u) / 255u);
   const bool pulseOn = (s.phase < 6554);                                       // first 10 % of the cycle
+  // palette rotation shared by the whole string; the per-traveller motions refine it per pixel
+  int rotBase = 0;
+  if (synced) rotBase = (int)s.lap + ((c.brightMotion == BM_BREATHE && s.phase >= 0xC000u) ? 1 : 0);   // sine is lowest at 3/4 cycle
+  else if (c.colorMotion == CM_STEP) rotBase = (int)s.colorOffset;
   // firework: 0..40 % a white charge runs, 40..50 % burst, 50..100 % fade
   const uint32_t fw = s.phase;
   const int chargePos = (int)((fw * 5u / 2u * (uint32_t)seg) >> 16);          // 0..seg during the first 40 %
@@ -327,6 +352,24 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
     const int p = effPos(i, n, c.direction);
     const int pl = (p + pad) % seg;                                          // position inside its copy
     uint8_t r = 0, g = 0, b = 0;
+
+    // palette rotation for this bulb: which traveller it belongs to
+    int rotRaw = rotBase;
+    if (synced) {
+      if (c.brightMotion == BM_COMET && train) {
+        // the comet whose head is in copy k on lap L was in copy k-1 on lap L-1: L - k names it for its whole run
+        int k = (p + pad) / seg;
+        if (cometHead - pl < 0) ++k;                                           // this is the tail of the comet ahead
+        rotRaw = rotBase + LAP_MOD - (k % LAP_MOD);
+      } else if (c.brightMotion == BM_STACKER) {
+        const int block = (int)c.dots;
+        const int landed = (pl >= seg - (int)s.stacked) ? (seg - 1 - pl) / block : (int)s.stacked / block;   // else: the block in flight
+        rotRaw = rotBase + landed;
+      } else if (c.brightMotion == BM_SEQUENTIAL) {
+        if ((p / unit) % segUnits <= activeUnit) rotRaw = rotBase + 1;         // the bright block has been here this lap
+      }
+    }
+    const int rot = rotRaw % nc;                                               // rotRaw >= 0
 
     // colour source
     const int q = (c.colorMotion == CM_SLIDE) ? (p + (int)s.slide) : p;      // slid position
