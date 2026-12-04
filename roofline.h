@@ -19,7 +19,9 @@
 // when the brightness motion has a cycle (stepSynced()): the palette steps
 // with that cycle instead - each comet and each stacker block carries its own
 // colour, paint and firework change while dark, breathe at its dimmest point,
-// pulse on the flash, and sequential's bright block repaints as it passes.
+// pulse on the flash, sequential's bright block repaints as it passes, and
+// each wave crest carries its own colour (a bulb changes in the trough, which
+// then dips to black).
 //
 // A "show" is a built-in list of such picks (using the user's palette) that is
 // rotated through every dwell interval.
@@ -190,10 +192,10 @@ static inline int effPos(int i, int n, uint8_t dir) {
 }
 
 // True when colour motion STEP follows this brightness motion's cycle instead
-// of its own clock (steady and wave have no moment to hide a change in).
+// of its own clock (steady has no moment to hide a change in).
 static inline bool stepSynced(uint8_t brightMotion) {
   switch (brightMotion) {
-    case BM_COMET: case BM_PAINT: case BM_STACKER: case BM_BREATHE:
+    case BM_WAVE: case BM_COMET: case BM_PAINT: case BM_STACKER: case BM_BREATHE:
     case BM_PULSE: case BM_SEQUENTIAL: case BM_FIREWORK: return true;
     default: return false;
   }
@@ -365,6 +367,10 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
         const int block = (int)c.dots;
         const int landed = (pl >= seg - (int)s.stacked) ? (seg - 1 - pl) / block : (int)s.stacked / block;   // else: the block in flight
         rotRaw = rotBase + landed;
+      } else if (c.brightMotion == BM_WAVE) {
+        // same position as the brightness below; the sine is lowest at 192, so count the troughs that have passed
+        const int waveLen = (2 * unit * nc < 8) ? 8 : 2 * unit * nc;
+        rotRaw = rotBase + (((p * 256) / waveLen + (int)(s.phase >> 8) + 64) >> 8);
       } else if (c.brightMotion == BM_SEQUENTIAL) {
         if ((p / unit) % segUnits <= activeUnit) rotRaw = rotBase + 1;         // the bright block has been here this lap
       }
@@ -422,7 +428,8 @@ static inline void step(State &s, Config c, uint32_t dtMs, SetPixel &&setPixel) 
       case BM_WAVE: {
         const int waveLen = (2 * unit * nc < 8) ? 8 : 2 * unit * nc;
         const uint8_t idx = (uint8_t)(((p * 256) / waveLen + (s.phase >> 8)) & 255);
-        scale = (uint8_t)(30 + ((uint16_t)s.sine[idx] * 225u) / 255u);
+        // stepping colours: the trough goes fully dark so the change is hidden in it
+        scale = synced ? s.sine[idx] : (uint8_t)(30 + ((uint16_t)s.sine[idx] * 225u) / 255u);
         break;
       }
       case BM_COMET: {

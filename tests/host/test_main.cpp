@@ -822,7 +822,29 @@ TEST(roofline_colour_step_follows_the_brightness_motion) {
   }
   CHECK(changes >= 8);
   // steady keeps its own clock (covered by roofline_colour_step_and_single)
-  CHECK(!roofline::stepSynced(roofline::BM_STEADY) && !roofline::stepSynced(roofline::BM_WAVE));
+  CHECK(!roofline::stepSynced(roofline::BM_STEADY));
+  // wave: every bulb changes in its own trough, and neighbouring crests differ
+  setup(roofline::BM_WAVE, 1);
+  changes = 0;
+  int darkSeen = 0;
+  for (int f = 0; f < 500; ++f) {
+    roofStep(st, c, 20);
+    bool has[3] = {false, false, false};
+    for (int i = 0; i < N; ++i) {
+      const int id = roofIdent(i);
+      CHECK(id < 3);
+      if (id < 0) { ++darkSeen; continue; }                  // the trough is black; prev keeps the last colour shown
+      has[id] = true;
+      if (prev[i] >= 0 && id != prev[i]) { ++changes; CHECK(roofLevel(i) <= 4); }
+      if (i > 0 && roofIdent(i - 1) >= 0 && id != roofIdent(i - 1)) CHECK(roofLevel(i) <= 4 && roofLevel(i - 1) <= 4);
+      prev[i] = id;
+    }
+    CHECK(has[0] && has[1] && has[2]);
+  }
+  CHECK(changes > 1000 && darkSeen > 1000);
+  // without stepping colours the wave keeps its dim floor
+  c.colorMotion = roofline::CM_FIXED;
+  for (int f = 0; f < 100; ++f) { roofStep(st, c, 20); CHECK(g_frame.litCount() == N); }
   CHECK(roofline::LAP_MOD % 1 == 0 && roofline::LAP_MOD % 2 == 0 && roofline::LAP_MOD % 3 == 0 &&
         roofline::LAP_MOD % 4 == 0 && roofline::LAP_MOD % 5 == 0);
 }
