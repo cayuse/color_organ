@@ -1,0 +1,19 @@
+// Example show for tools/pixelpaint.py - see docs/WRITING_SHOWS.md
+//   python3 tools/pixelpaint.py <device> --file shows/example.txt --loop
+
+// candy cane, then the same stripes shifted by two bulbs
+*off 50*(red red white white) ~400
+*off white white 50*(red red white white) ~400
+*off 50*(red red white white) ~400
+*off white white 50*(red red white white) ~400
+
+// build up from the start of the strip in three steps
+clear ~300
+add 20*green ~300
+add @20 20*red ~300
+add @40 20*gold ~300
+
+// everything warm white, then a slow blink
+*warm ~1500
+clear ~200
+*warm ~1500
