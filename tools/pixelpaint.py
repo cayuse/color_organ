@@ -162,8 +162,8 @@ def parse_frames(text, default_hold_ms=0):
         clear = True
         if part.lower() == "add" or part.lower().startswith("add "):
             part, clear = part[3:], False
-        elif part.lower() == "clear":
-            part = ""
+        elif part.lower() == "clear" or part.lower().startswith("clear "):
+            part = part[5:]                  # a blank frame, optionally with a hold: "clear ~300"
         ops = parse_picture(part)
         waits = [arg for op, arg in ops if op == "wait"]
         frames.append((ops, sum(waits) if waits else default_hold_ms, clear))

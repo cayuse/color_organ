@@ -72,6 +72,8 @@ is selected; the packet format (start flag, run-length colour runs, end flag) is
 documented at the top of `pixelstream.h`. The mode is never saved: after a restart the
 device returns to the last other mode.
 
+How to write a show (frames, holds, files, generating movement): [docs/WRITING_SHOWS.md](docs/WRITING_SHOWS.md).
+
 ## Source layout
 
 | File | What it holds |
