@@ -12,6 +12,7 @@
 //   colorutil.h colour math (pure C++, tested on the PC)
 //   settings.h  settings struct + EEPROM image codec (pure C++, tested)
 //   timeutil.h  wrap-safe timing + button debouncer (pure C++, tested)
+//   pixelstream.h  packet format of the pixel stream mode (pure C++, tested)
 //   web_ui.h    HTTP pages and handlers
 //   this file   hardware glue: strip, I2S, WiFi/OTA, modes, setup/loop
 //
@@ -40,6 +41,7 @@
 #include <esp_rom_crc.h>
 #include <esp_flash.h>
 #include <esp_private/esp_flash_internal.h>   // esp_flash_set_dangerous_write_protection()
+#include <lwip/sockets.h>
 
 #include "config.h"
 #include "bandtune.h"
@@ -50,6 +52,7 @@
 #include "cycler.h"
 #include "layout.h"
 #include "settings.h"
+#include "pixelstream.h"
 #include "secrets.h"   // WIFI_SSID, WIFI_PASSWORD, OTA_PASSWORD (gitignored)
 
 #define HOSTNAME_BASE "vmini"
@@ -97,6 +100,16 @@ dsp::DcBlocker g_dc;
 dsp::BandState g_bands;
 bandtune::State g_tune;      // self-tuning band edges; learned once per power-on, kept across mode changes
 roofline::State g_roof;      // roofline shows (per-bulb overlay state, clocks)
+
+// --- pixel stream (MODE_STREAM)
+int      g_streamSock = -1;           // UDP socket, open only while the mode runs
+bool     g_streamRetryArmed = false;  // an open failed; g_streamLastTry is valid
+uint32_t g_streamLastTry = 0;
+uint8_t  g_streamBuf[pixelstream::MAX_PACKET + 1];   // +1: an oversized datagram shows up as an illegal length
+uint32_t g_streamPackets = 0;         // accepted packets
+uint32_t g_streamRejected = 0;        // packets that failed validation
+uint32_t g_streamFrames = 0;          // frames put on the LEDs
+uint8_t  g_streamLastError = 0;       // pixelstream::Result of the last rejected packet
 
 // --- network
 bool     g_netUp = false;
@@ -373,6 +386,78 @@ void audioAnalyse(float scaled[dsp::NUM_BANDS]) {
 }
 
 // ============================================================================
+// PIXEL STREAM INPUT (UDP)
+// ============================================================================
+// Plain lwIP socket rather than NetworkUDP: that class mallocs and frees two
+// buffers for every datagram, which is exactly the heap churn this firmware
+// avoids. Here a datagram is copied straight into a static buffer.
+void streamStop() {
+  if (g_streamSock >= 0) close(g_streamSock);
+  g_streamSock = -1;
+  g_streamRetryArmed = false;
+}
+
+bool streamStart() {
+  if (g_streamSock >= 0) return true;
+  g_streamRetryArmed = true;
+  g_streamLastTry = millis();
+  int s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s < 0) {
+    Serial.println("ERROR: pixel stream socket() failed");
+    return false;
+  }
+  struct sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_port = htons(STREAM_UDP_PORT);
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  if (bind(s, (struct sockaddr *)&addr, sizeof(addr)) != 0 || fcntl(s, F_SETFL, O_NONBLOCK) != 0) {
+    Serial.println("ERROR: pixel stream bind failed");
+    close(s);
+    return false;
+  }
+  g_streamSock = s;
+  g_streamRetryArmed = false;
+  return true;
+}
+
+// Take what has arrived (a bounded number of packets) and paint it. Never
+// waits: with nothing to read it returns at once. The picture stays on the
+// strip until the sender changes it or another mode is chosen.
+void runStream(uint32_t now) {
+  if (g_streamSock < 0) {
+    if (g_streamRetryArmed && !elapsed(now, g_streamLastTry, STREAM_RETRY_MS)) return;
+    if (!streamStart()) return;
+  }
+  bool show = false;
+  const int n = strip->numPixels();
+  for (int k = 0; k < STREAM_MAX_PACKETS_PER_LOOP; ++k) {
+    int got = recvfrom(g_streamSock, g_streamBuf, sizeof(g_streamBuf), MSG_DONTWAIT, nullptr, nullptr);
+    if (got < 0) break;                       // nothing waiting (or an error: try again next pass)
+    pixelstream::Header h;
+    pixelstream::Result res = pixelstream::parse(g_streamBuf, (size_t)got, h);
+    if (res != pixelstream::OK) {
+      g_streamRejected++;
+      g_streamLastError = (uint8_t)res;
+      continue;
+    }
+    g_streamPackets++;
+    const uint8_t bright = cfg.brightness;
+    pixelstream::apply(g_streamBuf, h, n, [bright](int i, uint8_t r, uint8_t g, uint8_t b) {
+      strip->setPixelColor((uint16_t)i, scale8(r, bright), scale8(g, bright), scale8(b, bright));
+    });
+    if (h.flags & pixelstream::FLAG_SHOW) show = true;
+  }
+  if (show) {
+    g_streamFrames++;
+    g_forceDraw = false;
+    g_lastDraw = now;
+    stripShow();
+  } else if (frameDue(now, STREAM_REFRESH_MS)) {
+    stripShow();
+  }
+}
+
+// ============================================================================
 // MODE STATE MACHINE
 // ============================================================================
 // The mode the user has asked for (what the UI should show as selected).
@@ -388,6 +473,8 @@ void enterMode(Mode m) {
   } else {
     audioStop();
   }
+  if (m == MODE_STREAM) streamStart();   // if this fails runStream() keeps retrying
+  else streamStop();
   currentMode = m;
   pendingMode = m;
   modeSwitching = false;
@@ -403,6 +490,7 @@ void enterMode(Mode m) {
 void beginModeSwitch(Mode m) {
   if (m >= MODE_COUNT) m = MODE_OFF;
   audioStop();
+  streamStop();
   stripFill(128, 0, 0);
   stripShow();
   pendingMode = m;
@@ -415,7 +503,7 @@ void switchMode(Mode m) {
   if (m >= MODE_COUNT) m = MODE_OFF;
   beginModeSwitch(m);
   g_safeMode = false;
-  if (cfg.mode != (uint8_t)m) {
+  if (modeIsSavable((uint8_t)m) && cfg.mode != (uint8_t)m) {
     cfg.mode = (uint8_t)m;
     settingsMarkDirty();
   }
@@ -574,6 +662,9 @@ void runMode(uint32_t now) {
     case MODE_ROOFLINE_SHOW:
       if (frameDue(now, 20)) drawRoofline(now, true);
       break;
+    case MODE_STREAM:
+      runStream(now);
+      break;
     case MODE_OFF:
     default:
       if (frameDue(now, 100)) stripBlank();
@@ -590,6 +681,7 @@ void otaPrepare() {
   g_otaLastActivity = millis();
   settingsFlush();
   audioShutdown();
+  streamStop();
   stripBlank();
 }
 

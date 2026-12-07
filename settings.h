@@ -156,7 +156,7 @@ static inline void settingsSanitize(Settings &s) {
   Settings d;
   settingsDefaults(d);
   if (s.mode == 5) { s.mode = MODE_COLOR_ORGAN; s.organLayoutRandom = 1; }   // 2.1's Random Color Organ
-  if (!modeExists(s.mode)) s.mode = d.mode;
+  if (!modeIsSavable(s.mode)) s.mode = d.mode;
   if (s.organLayoutRandom > 1) s.organLayoutRandom = d.organLayoutRandom;
   if (s.colorOrder > COLOR_ORDER_RGB) s.colorOrder = d.colorOrder;
   if (s.totalPixels < 1 || s.totalPixels > MAX_PIXELS) s.totalPixels = d.totalPixels;

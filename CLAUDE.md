@@ -19,7 +19,7 @@ Read `docs/FIRMWARE_RULES.md` (the rules) and skim `docs/AUDIT.md` (why they exi
 - `build\esp32.esp32.esp32c3\` holds the last v1 binary — keep it as the rollback image.
 
 ## Layout
-- Pure, host-tested logic: `dsp.h`, `bandtune.h`, `roofline.h`, `layout.h`, `cycler.h`, `colorutil.h`,
+- Pure, host-tested logic: `dsp.h`, `bandtune.h`, `roofline.h`, `pixelstream.h`, `layout.h`, `cycler.h`, `colorutil.h`,
   `settings.h`, `timeutil.h`, `config.h`. No `Arduino.h` in these.
 - Hardware glue + state machine: `color_organ.ino`. HTTP: `web_ui.h`.
 - Toolchain: Arduino-ESP32 **4.0.0** (ESP-IDF 6.1). It is newer than most

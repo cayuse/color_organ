@@ -266,6 +266,7 @@ void sendRootPage() {
   pageModeButton(MODE_SINGLE_COLOR, "singlecolor-btn", "/singlecolor", "SINGLE COLOR");
   pageModeButton(MODE_ROOFLINE, "cycler-btn", "/roofline", "ROOFLINE");
   pageModeButton(MODE_ROOFLINE_SHOW, "cycler-btn", "/roofline", "ROOFLINE SHOW");
+  pageModeButton(MODE_STREAM, "singlecolor-btn", "/stream", "PIXEL STREAM");
   pageHint("OFF switches immediately. The others open their settings page; press &quot;Switch&quot; there to start the mode.");
 
   page.print("<hr><h2>Strip</h2>");
@@ -629,6 +630,38 @@ void handleSingleColor() {
   finishRequest("/singlecolor", sendSingleColorPage);
 }
 
+const char *streamErrorName(uint8_t e) {
+  switch (e) {
+    case pixelstream::ERR_SHORT:  return "too short";
+    case pixelstream::ERR_START:  return "no start flag";
+    case pixelstream::ERR_FLAGS:  return "unknown flag bit";
+    case pixelstream::ERR_LENGTH: return "run count does not match the length";
+    case pixelstream::ERR_END:    return "no end flag";
+    case pixelstream::ERR_RUN:    return "a run of 0 pixels";
+    default:                      return "none";
+  }
+}
+
+void sendStreamPage() {
+  pageHead("Pixel Stream Mode - vTree-mini", "Pixel Stream Mode");
+  pageModeStatus(MODE_STREAM, "showing whatever is sent to it", "/stream", "singlecolor-btn", "PIXEL STREAM");
+  page.printf("<div class='status'>Listening on UDP port %d &middot; %lu packets accepted, %lu rejected (last reason: %s), "
+              "%lu frames shown</div>",
+              STREAM_UDP_PORT, (unsigned long)g_streamPackets, (unsigned long)g_streamRejected,
+              streamErrorName(g_streamLastError), (unsigned long)g_streamFrames);
+  pageHint("A computer paints the strip: <code>python3 tools/pixelpaint.py &lt;this device&gt;</code>. "
+           "The picture stays until it is changed or another mode is chosen. Colours are scaled by the "
+           "global brightness on the main page.");
+  pageHint("This mode is not remembered: after a restart the device goes back to the last other mode.");
+  page.print(BACK_BUTTON);
+  page.end();
+}
+
+void handleStream() {
+  if (argSwitchRequested()) requestMode(MODE_STREAM);
+  finishRequest("/stream", sendStreamPage);
+}
+
 void handleRoofline() {
   if (argSwitchRequested()) requestMode(MODE_ROOFLINE);
   if (server.hasArg("show") && server.arg("show") == "1") requestMode(MODE_ROOFLINE_SHOW);
@@ -667,7 +700,7 @@ void handleRoofline() {
 // Contract kept exactly as v1 (plain-text "OK" / 400 with a message).
 // ---------------------------------------------------------------- diagnostics
 void handleStatus() {
-  static char json[1800];
+  static char json[2000];
   uint64_t upMs = (uint64_t)(esp_timer_get_time() / 1000LL);
   int n = snprintf(json, sizeof(json),
     "{\"fw\":\"%s\",\"host\":\"%s\",\"uptime_s\":%llu,"
@@ -677,7 +710,9 @@ void handleStatus() {
     "\"heap_free\":%lu,\"heap_min_free\":%lu,\"heap_largest_block\":%lu,\"loop_stack_min_free\":%lu,"
     "\"wifi_connected\":%s,\"rssi\":%d,\"wifi_drops\":%lu,\"wifi_retries\":%lu,"
     "\"audio_running\":%s,\"audio_read_errors\":%lu,\"audio_restarts\":%lu,\"frames\":%lu,"
-    "\"loop_max_ms\":%lu,\"pixels\":%u,\"strip_alloc_ok\":%s,\"settings_commit_fails\":%lu,\"bands\":[",
+    "\"loop_max_ms\":%lu,\"pixels\":%u,\"strip_alloc_ok\":%s,\"settings_commit_fails\":%lu,"
+    "\"stream_port\":%d,\"stream_listening\":%s,\"stream_packets\":%lu,\"stream_rejected\":%lu,"
+    "\"stream_last_error\":\"%s\",\"stream_frames\":%lu,\"bands\":[",
     FW_VERSION, g_hostname, (unsigned long long)(upMs / 1000ULL),
     resetReasonName(g_resetReason), (unsigned long)rtcDiag.bootCount, (unsigned long)rtcDiag.abnormalResets,
     resetReasonName((esp_reset_reason_t)rtcDiag.lastAbnormalReason), (unsigned long)rtcDiag.consecutiveCrashes,
@@ -688,7 +723,9 @@ void handleStatus() {
     g_netUp ? "true" : "false", g_netUp ? (int)WiFi.RSSI() : 0, (unsigned long)g_wifiDrops, (unsigned long)g_wifiRetries,
     g_audioEnabled ? "true" : "false", (unsigned long)g_audioErrors, (unsigned long)g_audioRestarts, (unsigned long)g_frames,
     (unsigned long)g_loopMaxMs, (unsigned)strip->numPixels(),
-    (strip->numPixels() == cfg.totalPixels) ? "true" : "false", (unsigned long)g_settingsCommitFails);
+    (strip->numPixels() == cfg.totalPixels) ? "true" : "false", (unsigned long)g_settingsCommitFails,
+    STREAM_UDP_PORT, (g_streamSock >= 0) ? "true" : "false", (unsigned long)g_streamPackets,
+    (unsigned long)g_streamRejected, streamErrorName(g_streamLastError), (unsigned long)g_streamFrames);
   // Per-band analyser state: val = log energy of the last frame, mean/sigma =
   // what the auto-EQ normalises against, level = smoothed band level, out =
   // what the renderer got, gated = the sustained-silence rule zeroed the band.
@@ -1019,6 +1056,7 @@ void setupWebServer() {
   server.on("/cycler", handleCycler);
   server.on("/singlecolor", handleSingleColor);
   server.on("/roofline", handleRoofline);
+  server.on("/stream", handleStream);
   server.on("/status", handleStatus);
   server.on("/spectrum", handleSpectrum);
 

@@ -3,7 +3,7 @@
 #pragma once
 #include <stdint.h>
 
-#define FW_VERSION "2.1.0"
+#define FW_VERSION "2.3.0"
 
 // ---------------------------------------------------------------- pins (ESP32-C3)
 // NOTE: GPIO2, GPIO8 and GPIO9 are boot-strapping pins on the C3. GPIO9 held LOW
@@ -44,6 +44,12 @@
 #define AUDIO_MAX_CONSEC_ERRORS   10
 #define AUDIO_RESTART_BACKOFF_MS  1000u
 
+// ---------------------------------------------------------------- pixel stream
+#define STREAM_UDP_PORT           4210     // pixelstream.h packets, accepted only in MODE_STREAM
+#define STREAM_RETRY_MS           1000u    // socket could not be opened: try again this often
+#define STREAM_REFRESH_MS         250u     // re-send the held frame so a glitched pixel heals
+#define STREAM_MAX_PACKETS_PER_LOOP 8      // bound on the work done in one loop() pass
+
 // ---------------------------------------------------------------- modes
 enum Mode : uint8_t {
   MODE_OFF = 0,
@@ -54,6 +60,7 @@ enum Mode : uint8_t {
   // 5 was RANDOM_COLOR_ORGAN (folded into COLOR_ORGAN's layout setting in 2.2; a saved 5 migrates)
   MODE_ROOFLINE = 6,          // one pick per axis (roofline.h)
   MODE_ROOFLINE_SHOW = 7,     // rotates through the built-in scenes
+  MODE_STREAM = 8,            // a PC paints the strip over UDP (pixelstream.h); never saved
   MODE_COUNT
 };
 
@@ -63,6 +70,12 @@ static inline bool modeIsAudio(uint8_t m) {
 
 static inline bool modeExists(uint8_t m) {
   return m < MODE_COUNT && m != 3 && m != 5;
+}
+
+// Modes that may be stored as the mode to restore at boot. The stream mode shows
+// nothing until a PC sends to it, so a power cut must not come back up in it.
+static inline bool modeIsSavable(uint8_t m) {
+  return modeExists(m) && m != MODE_STREAM;
 }
 
 static inline Mode modeNext(uint8_t m) {

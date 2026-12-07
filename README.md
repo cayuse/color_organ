@@ -63,6 +63,15 @@ bass-heavy vs. bright tracks with no manual tuning.
    `build\v2\color_organ.ino.bin` at `http://<device>/update`
    (user `admin`, password = `OTA_PASSWORD`). Set the pixel count in the web UI.
 
+## Painting the strip from a PC (pixel stream mode)
+
+`python3 tools/pixelpaint.py <device>` switches the device to pixel stream mode and
+lets you type pictures (`20*red 20*green *blue`, `25*(warm warm off off)`, `@50 10*fff`);
+`--demo` streams a moving rainbow. The device listens on UDP port 4210 while that mode
+is selected; the packet format (start flag, run-length colour runs, end flag) is
+documented at the top of `pixelstream.h`. The mode is never saved: after a restart the
+device returns to the last other mode.
+
 ## Source layout
 
 | File | What it holds |
@@ -71,6 +80,7 @@ bass-heavy vs. bright tracks with no manual tuning.
 | `web_ui.h` | web pages and HTTP handlers |
 | `dsp.h` | audio analysis (band centers/widths and smoothing constants are at the top) |
 | `layout.h`, `cycler.h`, `colorutil.h` | LED layout, cycler animations, colour math |
+| `pixelstream.h` | packet format of the pixel stream mode (a PC paints the strip over UDP) |
 | `settings.h` | persisted settings and their flash layout |
 | `config.h`, `timeutil.h` | pins/limits/timing, wrap-safe timers and debounce |
 | `tests/` | PC-side test suite for everything above except the first two |

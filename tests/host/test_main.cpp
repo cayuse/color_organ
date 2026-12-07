@@ -24,6 +24,7 @@
 #include "../../settings.h"
 #include "../../bandtune.h"
 #include "../../roofline.h"
+#include "../../pixelstream.h"
 
 // The same FFT library the firmware uses (its non-Arduino code path).
 #include "arduinoFFT.h"
@@ -1044,6 +1045,151 @@ TEST(mode_helpers) {
   s.mode = 5; s.organLayoutRandom = 0;
   settingsSanitize(s);
   CHECK(s.mode == MODE_COLOR_ORGAN && s.organLayoutRandom == 1);   // a saved random organ becomes the layout toggle
+  CHECK(modeExists(MODE_STREAM) && !modeIsAudio(MODE_STREAM) && !modeIsSavable(MODE_STREAM));
+  CHECK(modeIsSavable(MODE_OFF) && modeIsSavable(MODE_ROOFLINE_SHOW) && !modeIsSavable(3) && !modeIsSavable(MODE_COUNT));
+  s.mode = MODE_STREAM;
+  settingsSanitize(s);
+  CHECK(s.mode == MODE_OFF);                              // the stream mode is never the mode to boot into
+}
+
+// ============================================================================ pixel stream
+static std::vector<uint8_t> psPacket(uint8_t flags, uint16_t first, const std::vector<uint8_t> &runs) {
+  std::vector<uint8_t> p = {'L', 'X', flags, (uint8_t)(first & 0xFF), (uint8_t)(first >> 8),
+                            (uint8_t)((runs.size() / 4) & 0xFF), (uint8_t)((runs.size() / 4) >> 8)};
+  p.insert(p.end(), runs.begin(), runs.end());
+  p.push_back('X');
+  p.push_back('L');
+  return p;
+}
+
+struct PsStrip {
+  int n;
+  int outOfRange = 0;
+  std::vector<uint32_t> px;
+  explicit PsStrip(int count) : n(count), px((size_t)count, 0xAAAAAAu) {}
+  int apply(const std::vector<uint8_t> &pkt, pixelstream::Result *res = nullptr) {
+    pixelstream::Header h;
+    pixelstream::Result r = pixelstream::parse(pkt.data(), pkt.size(), h);
+    if (res) *res = r;
+    if (r != pixelstream::OK) return -1;
+    return pixelstream::apply(pkt.data(), h, n, [this](int i, uint8_t rr, uint8_t g, uint8_t b) {
+      if (i < 0 || i >= n) { ++outOfRange; return; }
+      px[(size_t)i] = ((uint32_t)rr << 16) | ((uint32_t)g << 8) | b;
+    });
+  }
+};
+
+TEST(pixelstream_paints_runs) {
+  PsStrip s(10);
+  pixelstream::Result r;
+  CHECK(s.apply(psPacket(pixelstream::FLAG_SHOW, 2, {3, 0xFF, 0x00, 0x10, 1, 1, 2, 3}), &r) == 4 && r == pixelstream::OK);
+  for (int i = 0; i < 10; ++i) {
+    uint32_t want = (i >= 2 && i <= 4) ? 0xFF0010u : (i == 5) ? 0x010203u : 0xAAAAAAu;   // untouched pixels keep their colour
+    CHECK(s.px[(size_t)i] == want);
+  }
+  // CLEAR blacks everything first, then paints
+  CHECK(s.apply(psPacket(pixelstream::FLAG_CLEAR, 9, {1, 9, 9, 9})) == 1);
+  for (int i = 0; i < 9; ++i) CHECK(s.px[(size_t)i] == 0);
+  CHECK(s.px[9] == 0x090909u);
+  // an empty packet is legal (e.g. just SHOW, or just CLEAR)
+  CHECK(s.apply(psPacket(pixelstream::FLAG_SHOW, 0, {})) == 0 && s.px[9] == 0x090909u);
+  CHECK(s.apply(psPacket(pixelstream::FLAG_CLEAR | pixelstream::FLAG_SHOW, 0, {})) == 0 && s.px[9] == 0);
+  CHECK(s.outOfRange == 0);
+  pixelstream::Header h;
+  CHECK(pixelstream::parse(psPacket(3, 0x1234, {7, 1, 2, 3}).data(), 13, h) == pixelstream::OK);
+  CHECK(h.flags == 3 && h.first == 0x1234 && h.runs == 1);
+}
+
+TEST(pixelstream_clips_to_the_strip) {
+  PsStrip s(10);
+  CHECK(s.apply(psPacket(0, 8, {255, 1, 1, 1, 255, 2, 2, 2})) == 2);       // runs past the end are cut off
+  CHECK(s.px[7] == 0xAAAAAAu && s.px[8] == 0x010101u && s.px[9] == 0x010101u);
+  CHECK(s.apply(psPacket(0, 10, {5, 3, 3, 3})) == 0);                      // starts exactly at the end
+  CHECK(s.apply(psPacket(0, 65535, {255, 3, 3, 3})) == 0);                 // starts far beyond it
+  CHECK(s.outOfRange == 0);
+  // every first pixel x every strip length, with the longest legal packet
+  std::vector<uint8_t> runs;
+  for (int i = 0; i < pixelstream::MAX_RUNS; ++i) { runs.push_back(255); runs.push_back(1); runs.push_back(2); runs.push_back(3); }
+  CHECK(psPacket(0, 0, runs).size() <= pixelstream::MAX_PACKET && psPacket(0, 0, runs).size() + 4 > pixelstream::MAX_PACKET);
+  const int lens[] = {1, 2, 255, 256, MAX_PIXELS};
+  for (int len : lens) {
+    for (int first = 0; first <= 65535; first += (first < 600 ? 1 : 997)) {
+      PsStrip t(len);
+      CHECK(t.apply(psPacket(pixelstream::FLAG_CLEAR, (uint16_t)first, runs)) == ((first < len) ? (len - first) : 0));
+      CHECK(t.outOfRange == 0);
+    }
+  }
+  // a strip of no pixels (or a bad count) paints nothing and clears nothing
+  PsStrip none(0);
+  CHECK(none.apply(psPacket(pixelstream::FLAG_CLEAR, 0, {1, 1, 1, 1})) == 0 && none.outOfRange == 0);
+  pixelstream::Header h;
+  std::vector<uint8_t> pkt = psPacket(pixelstream::FLAG_CLEAR, 0, {1, 1, 1, 1});
+  CHECK(pixelstream::parse(pkt.data(), pkt.size(), h) == pixelstream::OK);
+  int calls = 0;
+  CHECK(pixelstream::apply(pkt.data(), h, -5, [&calls](int, uint8_t, uint8_t, uint8_t) { ++calls; }) == 0 && calls == 0);
+  CHECK(pixelstream::apply(nullptr, h, 10, [&calls](int, uint8_t, uint8_t, uint8_t) { ++calls; }) == 0 && calls == 0);
+}
+
+TEST(pixelstream_rejects_bad_packets) {
+  PsStrip s(10);
+  pixelstream::Result r;
+  const std::vector<uint8_t> good = psPacket(pixelstream::FLAG_SHOW, 0, {2, 1, 2, 3, 3, 4, 5, 6});
+  std::vector<uint8_t> p;
+  pixelstream::Header h;
+  CHECK(pixelstream::parse(nullptr, 100, h) == pixelstream::ERR_SHORT);
+  for (size_t len = 0; len < good.size(); ++len) {          // every truncation is refused
+    p.assign(good.begin(), good.begin() + (long)len);
+    CHECK(s.apply(p, &r) == -1 && r != pixelstream::OK);
+  }
+  p = good; p.push_back(0);                 CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_LENGTH);   // trailing junk
+  {                                         // one run more than a datagram may carry, otherwise well formed
+    std::vector<uint8_t> runs((size_t)(pixelstream::MAX_RUNS + 1) * 4, 1);
+    CHECK(psPacket(0, 0, runs).size() == pixelstream::MAX_PACKET + 1);
+    CHECK(s.apply(psPacket(0, 0, runs), &r) == -1 && r == pixelstream::ERR_LENGTH);
+    runs.resize((size_t)pixelstream::MAX_RUNS * 4);
+    PsStrip big(MAX_PIXELS);
+    CHECK(big.apply(psPacket(0, 0, runs), &r) == pixelstream::MAX_RUNS && r == pixelstream::OK);
+  }
+  p = good; p[0] = 'l';                     CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_START);
+  p = good; p[1] = 0;                       CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_START);
+  p = good; p[2] = 0x04;                    CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_FLAGS);
+  p = good; p[2] = 0x83;                    CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_FLAGS);
+  p = good; p[5] = 3;                       CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_LENGTH);   // claims more runs than it has
+  p = good; p[5] = 1;                       CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_LENGTH);
+  p = good; p[6] = 0xFF;                    CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_LENGTH);
+  p = good; p[p.size() - 1] = 'X';          CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_END);
+  p = good; p[p.size() - 2] = 0;            CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_END);
+  p = good; p[7 + 4] = 0;                   CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_RUN);      // second run is empty
+  for (uint32_t v : s.px) CHECK(v == 0xAAAAAAu);            // none of them touched a pixel
+  CHECK(s.apply(good, &r) == 5 && r == pixelstream::OK);
+}
+
+TEST(pixelstream_survives_garbage) {
+  // Random datagrams, and valid packets with random damage: parse must never
+  // read outside the buffer (ASan checks the exact-size vector) and apply must
+  // never index outside the strip.
+  std::mt19937 rng(4210);
+  int accepted = 0;
+  for (int iter = 0; iter < 60000; ++iter) {
+    std::vector<uint8_t> p;
+    if (iter % 2) {
+      std::vector<uint8_t> runs((size_t)(rng() % 40) * 4);
+      for (auto &b : runs) b = (uint8_t)rng();
+      p = psPacket((uint8_t)(rng() % 4), (uint16_t)rng(), runs);
+      int hits = (int)(rng() % 3);
+      for (int k = 0; k < hits && !p.empty(); ++k) p[rng() % p.size()] = (uint8_t)rng();
+      if (rng() % 8 == 0) p.resize(rng() % (p.size() + 1));
+    } else {
+      p.resize(rng() % 64);
+      for (auto &b : p) b = (uint8_t)rng();
+      if (p.size() >= 2 && rng() % 2) { p[0] = 'L'; p[1] = 'X'; }
+    }
+    PsStrip s((int)(rng() % 600));
+    int painted = s.apply(p);
+    if (painted >= 0) ++accepted;
+    CHECK(painted <= s.n && s.outOfRange == 0);
+  }
+  CHECK(accepted > 1000);   // the damaged-but-valid half must really reach apply()
 }
 
 // ============================================================================ DSP
