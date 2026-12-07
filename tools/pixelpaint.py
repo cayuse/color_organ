@@ -18,6 +18,19 @@ The picture language - items separated by spaces, painted from pixel 0 onwards:
     *blue                         blue from here to the end of the strip
 
     "20*red 20*green *blue"   "@50 10*white"   "25*(warm warm off off)"
+
+Timing - handled here on the PC, never sent to the device:
+
+    ;                             end of a frame; the next one starts from a blank strip
+    ~500                          hold this frame for 500 ms before the next one
+    add ...                       at the start of a frame: paint over the previous frame
+
+    "*red ~500 ; *green ~500 ; *blue ~500"      three frames, half a second each
+    "*off ~300 ; add 10*red ~300 ; add @10 10*white ~300"     builds up in steps
+
+--loop repeats the frames (--loop 5 = five times, --loop 0 = until Ctrl-C), --delay
+sets the hold for frames without a ~, and --file reads the frames from a text file
+(one frame per line, or ';' between them; lines starting with // are comments).
 """
 import argparse
 import colorsys
@@ -56,7 +69,7 @@ def parse_colour(word):
 
 
 def parse_picture(text):
-    """Text -> list of ops: ('px', rgb) | ('skip', n) | ('goto', n) | ('fill', rgb)."""
+    """Text -> list of ops: ('px', rgb) | ('skip', n) | ('goto', n) | ('fill', rgb) | ('wait', ms)."""
     tokens = re.findall(r"\(|\)|\*|@|\+|#?\w+|\S", text.replace(",", " "))
     pos = 0
 
@@ -94,6 +107,9 @@ def parse_picture(text):
             elif t == "+":
                 take()
                 ops.append(("skip", number("+")))
+            elif t == "~":
+                take()
+                ops.append(("wait", number("~")))
             elif t == "*":
                 take()
                 if peek() is None:
@@ -134,6 +150,47 @@ def render(ops, pixels):
                 out[i] = arg
             cur = max(cur, pixels)
     return out
+
+
+def parse_frames(text, default_hold_ms=0):
+    """Text with ';' between frames -> list of (ops, hold in ms, clear first?)."""
+    frames = []
+    for part in text.split(";"):
+        part = part.strip()
+        if not part:
+            continue
+        clear = True
+        if part.lower() == "add" or part.lower().startswith("add "):
+            part, clear = part[3:], False
+        elif part.lower() == "clear":
+            part = ""
+        ops = parse_picture(part)
+        waits = [arg for op, arg in ops if op == "wait"]
+        frames.append((ops, sum(waits) if waits else default_hold_ms, clear))
+    return frames
+
+
+def read_frames_file(path):
+    with open(path, encoding="utf-8") as f:
+        lines = [ln for ln in f.read().splitlines() if not ln.strip().startswith("//")]
+    return ";".join(lines)
+
+
+def play(dev, frames, pixels, loops=1):
+    """Send the frames with their holds. loops=0 repeats until Ctrl-C. Returns pixels in the last frame."""
+    rendered = [(render(ops, pixels), hold, clear) for ops, hold, clear in frames]
+    if loops != 1 and sum(hold for _, hold, _ in rendered) == 0:
+        raise ValueError("a loop needs a hold somewhere (~500 in a frame, or --delay)")
+    due = time.monotonic()                   # scheduled, so the holds do not drift
+    n = 0
+    while loops == 0 or n < loops:
+        n += 1
+        for k, (painted, hold, clear) in enumerate(rendered):
+            dev.send(painted, clear)
+            if hold:
+                due = max(due, time.monotonic() - 1.0) + hold / 1000.0
+                time.sleep(max(0.0, due - time.monotonic()))
+    return len(rendered[-1][0]) if rendered else 0
 
 
 # ---------------------------------------------------------------- wire format
@@ -219,9 +276,10 @@ def demo(dev, pixels, fps):
         print()
 
 
-def interactive(dev, pixels):
+def interactive(dev, pixels, default_hold_ms):
     print(f"{pixels} pixels. Type a picture and press Enter; 'add <picture>' paints over the current one,")
-    print("'clear' blanks the strip, 'help' shows the language, 'quit' leaves (the picture stays).")
+    print("'clear' blanks the strip, 'loop <frames>' repeats until Ctrl-C, 'help' shows the language,")
+    print("'quit' leaves (the picture stays).")
     while True:
         try:
             line = input("paint> ").strip()
@@ -236,18 +294,19 @@ def interactive(dev, pixels):
         if word == "help":
             print(__doc__)
             continue
-        clear = True
-        if word == "clear":
-            line = ""
-        elif word.startswith("add "):
-            line, clear = line[4:], False
+        loops = 1
+        if word.startswith("loop "):
+            line, loops = line[5:], 0
         try:
-            painted = render(parse_picture(line), pixels)
+            frames = parse_frames(line, default_hold_ms)
+            count = play(dev, frames, pixels, loops)
         except ValueError as e:
             print(f"  {e}")
             continue
-        dev.send(painted, clear)
-        print(f"  {len(painted)} pixels painted")
+        except KeyboardInterrupt:
+            print("  stopped")
+            continue
+        print(f"  {count} pixels painted" + (f" (last of {len(frames)} frames)" if len(frames) > 1 else ""))
 
 
 def main():
@@ -256,6 +315,11 @@ def main():
     ap.add_argument("picture", nargs="?", help="picture to draw (omit for interactive mode)")
     ap.add_argument("--demo", action="store_true", help="moving rainbow until Ctrl-C")
     ap.add_argument("--fps", type=float, default=30.0, help="frame rate of --demo (default 30)")
+    ap.add_argument("--file", help="read the frames from this text file instead of the command line")
+    ap.add_argument("--loop", type=int, nargs="?", const=0, default=1, metavar="N",
+                    help="play the frames N times; --loop alone (or 0) repeats until Ctrl-C")
+    ap.add_argument("--delay", type=int, default=0, metavar="MS",
+                    help="hold for frames that have no ~ of their own (default 0)")
     ap.add_argument("--add", action="store_true", help="paint over the current picture instead of clearing it")
     ap.add_argument("--port", type=int, default=PORT, help=f"UDP port (default {PORT})")
     ap.add_argument("--pixels", type=int, help="strip length (default: ask the device)")
@@ -275,17 +339,26 @@ def main():
     except OSError as e:
         sys.exit(f"Cannot reach {args.device}: {e}")
 
+    if args.loop < 0 or args.delay < 0:
+        sys.exit("--loop and --delay cannot be negative")
     if args.demo:
         demo(dev, pixels, max(1.0, min(args.fps, 60.0)))
-    elif args.picture is not None:
+    elif args.picture is not None or args.file:
         try:
-            painted = render(parse_picture(args.picture), pixels)
-        except ValueError as e:
+            text = read_frames_file(args.file) if args.file else args.picture
+            frames = parse_frames(text, args.delay)
+            if args.add and frames:
+                frames[0] = (frames[0][0], frames[0][1], False)
+            if not frames:
+                frames = [([], 0, not args.add)]
+            count = play(dev, frames, pixels, args.loop)
+        except (ValueError, OSError) as e:
             sys.exit(str(e))
-        dev.send(painted, clear=not args.add)
-        print(f"{len(painted)} of {pixels} pixels painted")
+        except KeyboardInterrupt:
+            sys.exit("\nstopped (the last frame stays on the strip)")
+        print(f"{count} of {pixels} pixels painted" + (f" (last of {len(frames)} frames)" if len(frames) > 1 else ""))
     else:
-        interactive(dev, pixels)
+        interactive(dev, pixels, args.delay)
 
 
 if __name__ == "__main__":
