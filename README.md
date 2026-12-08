@@ -73,6 +73,7 @@ documented at the top of `pixelstream.h`. The mode is never saved: after a resta
 device returns to the last other mode.
 
 How to write a show (frames, holds, files, generating movement): [docs/WRITING_SHOWS.md](docs/WRITING_SHOWS.md).
+To find where things are on the string with the arrow keys: [docs/LEDSPAN.md](docs/LEDSPAN.md).
 
 ## Source layout
 
