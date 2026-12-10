@@ -116,7 +116,38 @@ for step in range(pixels):
     time.sleep(0.03)
 ```
 
-### A brightness for every pixel (raw pixels, firmware 2.4.0 or newer)
+## Brightness
+
+Put a comma and a level after a colour to dim it. The level is in hex, one or
+two digits; out of the box the scale is `0` (off) to `ff` (full):
+
+```
+*red,80                     the whole strip red at half brightness
+5*gold,40 5*gold,80 5*gold  three steps up to full
+3*(red green),20            a level on a group dims everything in it
+```
+
+Two hex digits per pixel is a lot to write by hand, so you can pick a smaller
+scale. A line that says `levels 0-8` makes `0` off and `8` full for every frame
+after it (`--levels 0-8` on the command line does the same for the whole run):
+
+```
+levels 0-8
+*blue,1 ~200
+*blue,2 ~200
+*blue,4 ~200
+*blue,8 ~200
+```
+
+The scale is written in decimal (`0-8`, `0-16`, `0-255`); the levels in the
+frames are always hex, so a scale up to `0-15` needs only one digit (`red,0` to
+`red,f`), and on `0-16` full is `red,10`. The script spreads your scale evenly
+over the device's 0-255, and a level outside the scale is reported as an error.
+A level is never mistaken for a colour: `red,green` and `red,f00` are still two
+pixels. Brightness is worked out on the computer and sent as ordinary colours,
+so it works with any firmware.
+
+### A brightness for every pixel from Python (raw pixels, firmware 2.4.0 or newer)
 
 `dev.send_raw()` takes a list with one entry per pixel, `(red, green, blue)` or
 `(red, green, blue, intensity)`. Intensity 255 is the colour as given and 0 is
