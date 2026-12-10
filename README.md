@@ -72,6 +72,10 @@ is selected; the packet format (start flag, run-length colour runs or raw red/gr
 documented at the top of `pixelstream.h`. The mode is never saved: after a restart the
 device returns to the last other mode.
 
+If pictures arrive unreliably, `python3 tools/streamtest.py <device>` measures how many
+packets the WiFi link loses: it sends random frames at several speeds, compares what was
+sent with what the device counted, and puts the device back in its mode afterwards.
+
 How to write a show (frames, holds, files, generating movement): [docs/WRITING_SHOWS.md](docs/WRITING_SHOWS.md).
 To find where things are on the string with the arrow keys: [docs/LEDSPAN.md](docs/LEDSPAN.md).
 
