@@ -170,8 +170,10 @@ clear=False)` paints only the pixels from 100 onwards and leaves the rest alone.
 
 - **Brightness.** Colours are scaled by the global brightness on the device's
   main page, so `ffffff` is only full white with the slider at 255.
-- **Speed.** 30 frames a second (`~33`) has been tested and every frame was
-  shown. Much shorter holds may drop frames.
+- **Speed.** 30 frames a second (`~33`) is a safe target. Measured on a 200-bulb
+  string: at 30 every frame was shown, at 60 all but one or two in 240, and
+  asking for 100 gave about 90. A longer string is slower in proportion (the
+  LEDs take 30 microseconds each), so 400 bulbs top out near 65.
 - **The computer has to stay on.** The show runs on the PC. If the script stops,
   the strip keeps the last frame.
 - **Not remembered.** After a restart or power cut the device returns to its
