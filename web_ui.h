@@ -635,7 +635,7 @@ const char *streamErrorName(uint8_t e) {
     case pixelstream::ERR_SHORT:  return "too short";
     case pixelstream::ERR_START:  return "no start flag";
     case pixelstream::ERR_FLAGS:  return "unknown flag bit";
-    case pixelstream::ERR_LENGTH: return "run count does not match the length";
+    case pixelstream::ERR_LENGTH: return "entry count does not match the length";
     case pixelstream::ERR_END:    return "no end flag";
     case pixelstream::ERR_RUN:    return "a run of 0 pixels";
     default:                      return "none";
@@ -711,7 +711,7 @@ void handleStatus() {
     "\"wifi_connected\":%s,\"rssi\":%d,\"wifi_drops\":%lu,\"wifi_retries\":%lu,"
     "\"audio_running\":%s,\"audio_read_errors\":%lu,\"audio_restarts\":%lu,\"frames\":%lu,"
     "\"loop_max_ms\":%lu,\"pixels\":%u,\"strip_alloc_ok\":%s,\"settings_commit_fails\":%lu,"
-    "\"stream_port\":%d,\"stream_listening\":%s,\"stream_packets\":%lu,\"stream_rejected\":%lu,"
+    "\"stream_port\":%d,\"stream_raw\":true,\"stream_listening\":%s,\"stream_packets\":%lu,\"stream_rejected\":%lu,"
     "\"stream_last_error\":\"%s\",\"stream_frames\":%lu,\"bands\":[",
     FW_VERSION, g_hostname, (unsigned long long)(upMs / 1000ULL),
     resetReasonName(g_resetReason), (unsigned long)rtcDiag.bootCount, (unsigned long)rtcDiag.abnormalResets,

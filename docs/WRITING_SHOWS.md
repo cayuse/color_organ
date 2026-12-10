@@ -116,6 +116,25 @@ for step in range(pixels):
     time.sleep(0.03)
 ```
 
+### A brightness for every pixel (raw pixels, firmware 2.4.0 or newer)
+
+`dev.send_raw()` takes a list with one entry per pixel, `(red, green, blue)` or
+`(red, green, blue, intensity)`. Intensity 255 is the colour as given and 0 is
+off, so a pixel can be faded without working out a new colour for it:
+
+```python
+if not dev.supports_raw():
+    sys.exit("this firmware is too old for raw pixels")
+for level in range(0, 256, 5):
+    dev.send_raw([(255, 170, 0, level)] * pixels)     # the whole strip fades up in gold
+    time.sleep(0.03)
+```
+
+Every pixel costs four bytes whatever its colour, and one network packet holds
+365 of them; a longer strip is sent as two packets. `dev.send_raw(list, first=100,
+clear=False)` paints only the pixels from 100 onwards and leaves the rest alone.
+`python3 tools/pixelpaint.py <device> --demo --raw` shows it working.
+
 ## Good to know
 
 - **Brightness.** Colours are scaled by the global brightness on the device's

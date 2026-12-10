@@ -4,6 +4,7 @@
     python3 tools/pixelpaint.py DEVICE                    interactive: type a picture, press Enter
     python3 tools/pixelpaint.py DEVICE "5*ffffff 10*red"  draw one picture and exit
     python3 tools/pixelpaint.py DEVICE --demo             moving rainbow until Ctrl-C
+    python3 tools/pixelpaint.py DEVICE --demo --raw       the same as raw pixels, with a brightness wave
 
 DEVICE is the device's IP address or name (e.g. vmini1234.local). The script
 switches the device to pixel stream mode by itself. Needs only Python 3.
@@ -35,6 +36,7 @@ sets the hold for frames without a ~, and --file reads the frames from a text fi
 import argparse
 import colorsys
 import json
+import math
 import re
 import socket
 import sys
@@ -43,7 +45,7 @@ import urllib.request
 
 PORT = 4210
 MODE_STREAM = 8
-FLAG_SHOW, FLAG_CLEAR = 1, 2
+FLAG_SHOW, FLAG_CLEAR, FLAG_RAW = 1, 2, 4
 MAX_RUNS = 365            # what fits one un-fragmented datagram (pixelstream::MAX_RUNS)
 MAX_OPS = 200_000         # a typo like 99999999*red must not eat the PC's memory
 
@@ -225,6 +227,29 @@ def encode(painted, clear=True):
     return out
 
 
+def encode_raw(pixels, first=0, clear=True):
+    """List of (r, g, b) or (r, g, b, intensity), one per pixel from `first` -> list of raw datagrams.
+
+    Raw packets (pixelstream::FLAG_RAW) carry every pixel on its own: four bytes,
+    red green blue intensity. Intensity 255 (the default) is the colour as given,
+    0 is off; the device multiplies it in. CLEAR on the first, SHOW on the last."""
+    body = bytearray()
+    for px in pixels:
+        if len(px) not in (3, 4):
+            raise ValueError("a raw pixel is (r, g, b) or (r, g, b, intensity)")
+        body += bytes(px) if len(px) == 4 else bytes(px) + b"\xff"
+    chunks = [body[k:k + MAX_RUNS * 4] for k in range(0, len(body), MAX_RUNS * 4)] or [b""]
+    out = []
+    for k, chunk in enumerate(chunks):
+        flags = FLAG_RAW | (FLAG_CLEAR if clear and k == 0 else 0) | (FLAG_SHOW if k == len(chunks) - 1 else 0)
+        start = first + k * MAX_RUNS
+        if not 0 <= start <= 0xFFFF:
+            raise ValueError("first pixel out of range")
+        out.append(b"LX" + bytes([flags]) + start.to_bytes(2, "little")
+                   + (len(chunk) // 4).to_bytes(2, "little") + bytes(chunk) + b"XL")
+    return out
+
+
 # ---------------------------------------------------------------- device
 class Device:
     def __init__(self, host, port):
@@ -238,6 +263,9 @@ class Device:
 
     def status(self):
         return json.loads(self.http("/status?peek=1"))
+
+    def supports_raw(self):
+        return bool(self.status().get("stream_raw"))
 
     def enter_stream_mode(self):
         st = self.status()
@@ -259,8 +287,13 @@ class Device:
         for pkt in encode(painted, clear):
             self.sock.sendto(pkt, self.addr)
 
+    def send_raw(self, pixels, first=0, clear=True):
+        """One (r, g, b) or (r, g, b, intensity) per pixel, starting at pixel `first`."""
+        for pkt in encode_raw(pixels, first, clear):
+            self.sock.sendto(pkt, self.addr)
 
-def demo(dev, pixels, fps):
+
+def demo(dev, pixels, fps, raw=False):
     print("Moving rainbow - Ctrl-C to stop (the last frame stays on the strip).")
     t = 0.0
     try:
@@ -269,7 +302,10 @@ def demo(dev, pixels, fps):
             for i in range(pixels):
                 r, g, b = colorsys.hsv_to_rgb((i / 60.0 + t) % 1.0, 1.0, 1.0)
                 frame[i] = (int(r * 255), int(g * 255), int(b * 255))
-            dev.send(frame)
+            if raw:                              # same colours, brightness wave in the intensity byte
+                dev.send_raw([frame[i] + (int(127.5 + 127.5 * math.sin(i / 8.0 - t * 20.0)),) for i in range(pixels)])
+            else:
+                dev.send(frame)
             t += 0.01
             time.sleep(1.0 / fps)
     except KeyboardInterrupt:
@@ -314,6 +350,8 @@ def main():
     ap.add_argument("device", help="IP address or host name of the device")
     ap.add_argument("picture", nargs="?", help="picture to draw (omit for interactive mode)")
     ap.add_argument("--demo", action="store_true", help="moving rainbow until Ctrl-C")
+    ap.add_argument("--raw", action="store_true",
+                    help="with --demo: send raw pixels (4 bytes each: r g b intensity) instead of runs; needs firmware 2.4.0")
     ap.add_argument("--fps", type=float, default=30.0, help="frame rate of --demo (default 30)")
     ap.add_argument("--file", help="read the frames from this text file instead of the command line")
     ap.add_argument("--loop", type=int, nargs="?", const=0, default=1, metavar="N",
@@ -341,8 +379,12 @@ def main():
 
     if args.loop < 0 or args.delay < 0:
         sys.exit("--loop and --delay cannot be negative")
+    if args.raw and not args.demo:
+        sys.exit("--raw goes with --demo (from Python, use Device.send_raw)")
+    if args.raw and not args.no_switch and not dev.supports_raw():
+        sys.exit("This firmware does not take raw pixel packets (needs 2.4.0 or newer).")
     if args.demo:
-        demo(dev, pixels, max(1.0, min(args.fps, 60.0)))
+        demo(dev, pixels, max(1.0, min(args.fps, 60.0)), args.raw)
     elif args.picture is not None or args.file:
         try:
             text = read_frames_file(args.file) if args.file else args.picture

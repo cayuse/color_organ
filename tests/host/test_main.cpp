@@ -1100,6 +1100,48 @@ TEST(pixelstream_paints_runs) {
   CHECK(h.flags == 3 && h.first == 0x1234 && h.runs == 1);
 }
 
+TEST(pixelstream_paints_raw_pixels) {
+  const uint8_t RAW = pixelstream::FLAG_RAW;
+  PsStrip s(10);
+  pixelstream::Result r;
+  // red, green, blue, intensity - one entry per pixel; a red of 0 is not an "empty run"
+  CHECK(s.apply(psPacket(RAW | pixelstream::FLAG_SHOW, 3, {0xFF, 0x80, 0x00, 255, 0x00, 0xFF, 0x40, 255, 200, 100, 50, 0}), &r) == 3
+        && r == pixelstream::OK);
+  for (int i = 0; i < 10; ++i) {
+    uint32_t want = (i == 3) ? 0xFF8000u : (i == 4) ? 0x00FF40u : (i == 5) ? 0u : 0xAAAAAAu;   // intensity 0 = off
+    CHECK(s.px[(size_t)i] == want);
+  }
+  // the intensity scales each channel exactly as scale8 does, for every value
+  for (int inten = 0; inten <= 255; ++inten) {
+    PsStrip t(2);
+    CHECK(t.apply(psPacket(RAW, 0, {255, 128, 1, (uint8_t)inten, 77, 0, 255, (uint8_t)inten})) == 2);
+    CHECK(t.px[0] == (((uint32_t)scale8(255, (uint8_t)inten) << 16) | ((uint32_t)scale8(128, (uint8_t)inten) << 8) | scale8(1, (uint8_t)inten)));
+    CHECK(t.px[1] == (((uint32_t)scale8(77, (uint8_t)inten) << 16) | scale8(255, (uint8_t)inten)));
+    CHECK((t.px[0] >> 16) == (uint32_t)inten);            // full red at intensity n is n
+  }
+  // CLEAR still blacks the rest, and pixels past the end are dropped
+  CHECK(s.apply(psPacket(RAW | pixelstream::FLAG_CLEAR, 8, {1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255})) == 2);
+  for (int i = 0; i < 8; ++i) CHECK(s.px[(size_t)i] == 0);
+  CHECK(s.px[8] == 0x010203u && s.px[9] == 0x040506u && s.outOfRange == 0);
+  CHECK(s.apply(psPacket(RAW, 65535, {1, 2, 3, 255})) == 0);
+  // a full datagram is MAX_RUNS pixels; every first pixel x strip length stays inside the strip
+  std::vector<uint8_t> body((size_t)pixelstream::MAX_RUNS * 4, 0x55);
+  const int lens[] = {1, 2, 364, 365, 366, 400, MAX_PIXELS};
+  for (int len : lens) {
+    for (int first = 0; first <= 65535; first += (first < 600 ? 1 : 997)) {
+      PsStrip t(len);
+      int want = (first < len) ? ((len - first < pixelstream::MAX_RUNS) ? (len - first) : pixelstream::MAX_RUNS) : 0;
+      CHECK(t.apply(psPacket(RAW, (uint16_t)first, body)) == want && t.outOfRange == 0);
+    }
+  }
+  // the length rules are the same as for runs
+  std::vector<uint8_t> p = psPacket(RAW, 0, {1, 2, 3, 4});
+  p[5] = 2;
+  CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_LENGTH);
+  body.resize((size_t)(pixelstream::MAX_RUNS + 1) * 4);
+  CHECK(s.apply(psPacket(RAW, 0, body), &r) == -1 && r == pixelstream::ERR_LENGTH);
+}
+
 TEST(pixelstream_clips_to_the_strip) {
   PsStrip s(10);
   CHECK(s.apply(psPacket(0, 8, {255, 1, 1, 1, 255, 2, 2, 2})) == 2);       // runs past the end are cut off
@@ -1152,7 +1194,7 @@ TEST(pixelstream_rejects_bad_packets) {
   }
   p = good; p[0] = 'l';                     CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_START);
   p = good; p[1] = 0;                       CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_START);
-  p = good; p[2] = 0x04;                    CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_FLAGS);
+  p = good; p[2] = 0x08;                    CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_FLAGS);
   p = good; p[2] = 0x83;                    CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_FLAGS);
   p = good; p[5] = 3;                       CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_LENGTH);   // claims more runs than it has
   p = good; p[5] = 1;                       CHECK(s.apply(p, &r) == -1 && r == pixelstream::ERR_LENGTH);
@@ -1175,7 +1217,7 @@ TEST(pixelstream_survives_garbage) {
     if (iter % 2) {
       std::vector<uint8_t> runs((size_t)(rng() % 40) * 4);
       for (auto &b : runs) b = (uint8_t)rng();
-      p = psPacket((uint8_t)(rng() % 4), (uint16_t)rng(), runs);
+      p = psPacket((uint8_t)(rng() % 8), (uint16_t)rng(), runs);
       int hits = (int)(rng() % 3);
       for (int k = 0; k < hits && !p.empty(); ++k) p[rng() % p.size()] = (uint8_t)rng();
       if (rng() % 8 == 0) p.resize(rng() % (p.size() + 1));
